@@ -110,3 +110,23 @@ def rp_group(robot_model: RobotModel):
         base_frame="base",
         tip_frames=("tool",),
     )
+
+
+SIX_DOF_ARM_URDF = '<?xml version="1.0"?>\n<robot name="six_dof_test_arm">\n  <link name="arm_base">\n    </link>\n  <link name="link1">\n    </link>\n  <joint name="joint1" type="revolute">\n    <origin xyz="0 0 0.123" rpy="0 0 -1.5708005694" />\n    <parent link="arm_base" />\n    <child link="link1" />\n    <axis xyz="0 0 1" />\n    <limit lower="-2.6179" upper="2.6179" effort="100" velocity="3" />\n  </joint>\n  <link name="link2">\n    </link>\n  <joint name="joint2" type="revolute">\n    <origin xyz="0 0 0" rpy="1.5708003268 0 -1.5708003268" />\n    <parent link="link1" />\n    <child link="link2" />\n    <axis xyz="0 0 1" />\n    <limit lower="0.0" upper="3.14" effort="100" velocity="3" />\n  </joint>\n  <link name="link3">\n    </link>\n  <joint name="joint3" type="revolute">\n    <origin xyz="0.28358 0.028726 0" rpy="0 0 0.1009501011" />\n    <parent link="link2" />\n    <child link="link3" />\n    <axis xyz="0 0 1" />\n    <limit lower="-2.967" upper="0.0" effort="100" velocity="3" />\n  </joint>\n  <link name="link4">\n    </link>\n  <joint name="joint4" type="revolute">\n    <origin xyz="-0.24221 0.068514 0" rpy="-1.5707994075 0.0000007137 1.382599809" />\n    <parent link="link3" />\n    <child link="link4" />\n    <axis xyz="0 0 1" />\n    <limit lower="-1.745" upper="1.745" effort="100" velocity="3" />\n  </joint>\n  <link name="link5">\n    </link>\n  <joint name="joint5" type="revolute">\n    <origin xyz="0 0 0" rpy="1.5708005694 0 0" />\n    <parent link="link4" />\n    <child link="link5" />\n    <axis xyz="0 0 1" />\n    <limit lower="-1.22173" upper="1.22173" effort="100" velocity="3" />\n  </joint>\n  <link name="link6">\n    </link>\n  <joint name="joint6" type="revolute">\n    <origin xyz="0 0.091 0.0014165" rpy="1.5707920842 0 -3.1415926536" />\n    <parent link="link5" />\n    <child link="link6" />\n    <axis xyz="0 0 1" />\n    <limit lower="-2.09439" upper="2.09439" effort="100" velocity="3" />\n  </joint>\n  <link name="link7">\n    </link>\n  <joint name="joint7" type="prismatic">\n    <origin xyz="0 0 0.13503" rpy="1.5708005694 0 3.1415926" />\n    <parent link="link6" />\n    <child link="link7" />\n    <axis xyz="0 0 -1" />\n    <limit lower="0" upper="0.0525" effort="100" velocity="1" />\n  </joint>\n  <link name="link8">\n    </link>\n  <joint name="joint8" type="prismatic">\n    <origin xyz="0 0 0.13503" rpy="-1.5708005694 0 3.1415926" />\n    <parent link="link6" />\n    <child link="link8" />\n    <axis xyz="0 0 1" />\n    <limit lower="-0.0525" upper="0" effort="100" velocity="1" />\n    <mimic joint="joint7" multiplier="-1" offset="0" />\n  </joint>\n  <link name="tcp" />\n  <joint name="tcp_joint" type="fixed">\n    <origin xyz="0 0 0.13503" rpy="0 0 0" />\n    <parent link="link6" />\n    <child link="tcp" />\n  </joint>\n</robot>'
+
+
+@pytest.fixture(scope="session")
+def six_dof_model(tmp_path_factory: pytest.TempPathFactory) -> RobotModel:
+    path = tmp_path_factory.mktemp("six_dof") / "six_dof_arm.urdf"
+    path.write_text(SIX_DOF_ARM_URDF, encoding="utf-8")
+    return RobotModel.from_urdf(path)
+
+
+@pytest.fixture(scope="session")
+def six_dof_group(six_dof_model: RobotModel):
+    return six_dof_model.create_group(
+        name="arm",
+        joint_names=("joint1", "joint2", "joint3", "joint4", "joint5", "joint6"),
+        base_frame="arm_base",
+        tip_frames=("tcp",),
+    )

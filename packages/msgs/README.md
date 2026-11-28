@@ -323,3 +323,8 @@ command = JointCommand.from_np(
 ```
 
 Timing and frame data are intentionally not part of the core schema. Carry them in Dora event context, topic naming, node configuration, or adapter layers.
+
+
+## Shared-memory 3D observations (Python 2.2+)
+
+`ShmObservationRing` and `ObservationHandle` transport point-cloud batches (`xyz_m`, optional `rgb_u8`, `normal_xyz`, `label_mask`) through a fixed-size `/dev/shm` Arrow IPC seqlock ring while keeping control-plane `ToolMessage` payloads compact and process-tracker safe.

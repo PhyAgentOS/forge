@@ -96,6 +96,30 @@ from .wire import (
     validate_response_correlation,
 )
 from .handler import ToolEndpointHandler
+from .lease import EndpointLeaseManager
+from .loopback_client import (
+    DEFAULT_BASE_URL,
+    GatewayError,
+    GatewayLoopbackClient,
+    GatewayOutcomeUnknown,
+    GatewayStopped,
+    GatewayTimeout,
+    LoopbackRequest,
+    LoopbackResponse,
+    LoopbackTimeoutError,
+    LoopbackTransportError,
+    LoopbackURL,
+    MockLoopbackTransport,
+)
+from .primitives import (
+    PRIMITIVE_CONVENTIONS,
+    PRIMITIVE_ERROR_SPECS,
+    PrimitiveErrorCode,
+    PrimitiveErrorSpec,
+    is_retryable,
+    primitive_error_spec,
+    to_tool_error,
+)
 
 try:
     __version__ = version("forge-tool")
@@ -103,6 +127,26 @@ except PackageNotFoundError:
     __version__ = "0+unknown"
 
 __all__ = [
+    "DEFAULT_BASE_URL",
+    "EndpointLeaseManager",
+    "GatewayError",
+    "GatewayLoopbackClient",
+    "GatewayOutcomeUnknown",
+    "GatewayStopped",
+    "GatewayTimeout",
+    "LoopbackRequest",
+    "LoopbackResponse",
+    "LoopbackTimeoutError",
+    "LoopbackTransportError",
+    "LoopbackURL",
+    "MockLoopbackTransport",
+    "PRIMITIVE_CONVENTIONS",
+    "PRIMITIVE_ERROR_SPECS",
+    "PrimitiveErrorCode",
+    "PrimitiveErrorSpec",
+    "is_retryable",
+    "primitive_error_spec",
+    "to_tool_error",
     "DEFAULT_MAX_MESSAGE_BYTES",
     "MAX_JSON_DEPTH",
     "MAX_SAFE_JSON_INTEGER",

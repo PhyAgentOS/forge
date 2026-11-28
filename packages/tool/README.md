@@ -414,6 +414,12 @@ Explicitly import from `forge_tool.dora`:
 - `tool_message_to_envelope`
 - `tool_envelope_to_message`
 
+## Endpoint lease, primitive errors, and loopback client (2.1+)
+
+- `EndpointLeaseManager`: readiness-gated endpoint registration and automatic lease renewal.
+- `PrimitiveErrorCode`, `PRIMITIVE_ERROR_SPECS`, `PRIMITIVE_CONVENTIONS`, `to_tool_error`: standard manipulation/navigation error semantics with non-retryable `OUTCOME_UNKNOWN` reconciliation rules.
+- `GatewayLoopbackClient`: dependency-free async HTTP/SSE loopback client for local Gateway Query and Action orchestration with confirmed cascade-cancel / Session stop handling.
+
 ## Protocol documentation
 
 - [Tool documentation index](https://github.com/PhyAgentOS/forge/blob/forge-tool-v2.0.1/interfaces/forge_tool/README.md)

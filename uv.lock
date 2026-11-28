@@ -312,7 +312,7 @@ source = { editable = "packages/common" }
 
 [[package]]
 name = "forge-kinematics"
-version = "2.0.0"
+version = "2.1.0"
 source = { editable = "packages/kinematics" }
 dependencies = [
     { name = "numpy" },
@@ -334,7 +334,7 @@ provides-extras = ["least-squares"]
 
 [[package]]
 name = "forge-msgs"
-version = "2.1.0"
+version = "2.2.0"
 source = { editable = "packages/msgs" }
 dependencies = [
     { name = "numpy" },
@@ -390,7 +390,7 @@ requires-dist = [
 
 [[package]]
 name = "forge-tool"
-version = "2.0.1"
+version = "2.1.0"
 source = { editable = "packages/tool" }
 
 [package.optional-dependencies]
