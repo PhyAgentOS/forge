@@ -83,7 +83,7 @@ class EndpointLeaseManager:
             try:
                 if not probe():
                     return False
-            except Exception as exc:  # any probe failure must gate registration.
+            except Exception as exc:  # noqa: BLE001 - any probe failure must gate registration.
                 _LOGGER.warning(
                     "readiness probe %d of endpoint %r raised: %s",
                     index,
@@ -103,13 +103,13 @@ class EndpointLeaseManager:
             raise ValueError("now must be finite")
         if self.stopped:
             return None
-        self._ready = self._probes_ready()
-        if not self._ready:
-            return None
         if self.lease_expires_at is not None and moment >= self.lease_expires_at:
             self._registered = False
             self.lease_expires_at = None
             self.next_registration = min(self.next_registration, moment)
+        self._ready = self._probes_ready()
+        if not self._ready:
+            return None
         if self.pending is not None and moment < self.response_deadline:
             return None
         if self.pending is not None:
@@ -147,6 +147,7 @@ class EndpointLeaseManager:
             if isinstance(ttl_ms, bool) or not isinstance(ttl_ms, int) or ttl_ms < 1:
                 self._registered = False
                 self.lease_expires_at = None
+                self.next_registration = moment + _RETRYABLE_RETRY_DELAY_S
                 return False
             self.next_registration = moment + ttl_ms / _LEASE_RENEWAL_DIVISOR
             self.lease_expires_at = moment + ttl_ms / _MS_PER_S

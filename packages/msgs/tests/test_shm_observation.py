@@ -15,7 +15,6 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-
 from forge_msgs import (
     ObservationEvictedError,
     ObservationHandle,
@@ -185,7 +184,7 @@ def _compact_json(handle: ObservationHandle) -> str:
 
 def test_handle_metric_fields_are_quantized_to_a_tenth_of_a_millimetre() -> None:
     handle = ObservationHandle(
-        shm_name="forge_obs_piper_dual_01",
+        shm_name="forge_obs_dual_arm_0001",
         slot_index=3,
         epoch_id=1042,
         frame_id="base_link",
@@ -227,7 +226,7 @@ def test_handle_signed_zero_is_normalized() -> None:
 
 def test_documented_handle_payload_is_compact() -> None:
     handle = ObservationHandle(
-        shm_name="forge_obs_piper_dual_01",
+        shm_name="forge_obs_dual_arm_0001",
         slot_index=3,
         epoch_id=1042,
         frame_id="base_link",
@@ -341,7 +340,7 @@ def test_attach_to_existing_segment() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Reader ownership of the multiprocessing resource tracker (G-M4-8c)
+# Reader ownership of the multiprocessing resource tracker
 # ---------------------------------------------------------------------------
 class _UnregisterRecorder:
     """A ``multiprocessing.resource_tracker`` stand-in that records ``unregister`` calls."""
@@ -356,12 +355,12 @@ class _UnregisterRecorder:
 def test_reader_attach_releases_the_producers_tracker_registration(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """G-M4-8c: only the creating handle may keep the exit-hook registration.
+    """Only the creating handle may keep the exit-hook registration.
 
     ``SharedMemory`` registers *every* attach with ``multiprocessing.resource_tracker``,
     whose shutdown hook ``shm_unlink``s whatever is still registered.  A short-lived reader
-    (``grasp_synthesizer`` attaching with ``create=False``) would therefore delete the
-    running ``perception_3d`` ring -- and report ``There appear to be 1 leaked
+    (a downstream consumer attaching with ``create=False``) would therefore delete the
+    running producer ring -- and report ``There appear to be 1 leaked
     shared_memory objects`` -- when it exits.  Forgetting the registration is what makes a
     reader side-effect free.
     """
@@ -506,3 +505,36 @@ def test_reader_process_leaves_the_producer_segment_alive() -> None:
         writer.close()
         with contextlib.suppress(FileNotFoundError):
             writer.unlink()
+
+
+def test_torn_write_nan_payload_raises_evicted_before_decode(
+    ring: ShmObservationRing, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Seqlock header re-validation must reject a torn NaN payload before ``_decode``."""
+
+    sentinel = np.array(
+        [[1.25, -2.5, 3.75], [4.5, -5.25, 6.125]], dtype=np.float32
+    )
+    handle = ring.write(sentinel, frame_id="base_link", captured_mono_ns=77)
+    offset = handle.slot_index * ring.slot_bytes
+    body = offset + shm_ring._HEADER_SIZE
+    sequence, _epoch, _captured, length, _checksum = shm_ring._HEADER.unpack_from(
+        ring.shm.buf, offset
+    )
+    raw_payload = bytes(ring.shm.buf[body : body + length])
+    float_bytes = struct.pack("<f", 3.75)
+    value_pos = raw_payload.find(float_bytes)
+    assert value_pos >= 0
+
+    original_validate = ring._validate_header
+
+    def simulate_concurrent_torn_write(*args: object) -> None:
+        original_validate(*args)  # type: ignore[arg-type]
+        # Simulate a concurrent writer starting an overwrite after header validation:
+        # sequence turns odd and a float32 inside the Arrow IPC body becomes NaN.
+        struct.pack_into("<f", ring.shm.buf, body + value_pos, float("nan"))
+        struct.pack_into("<Q", ring.shm.buf, offset, sequence + 1)
+
+    monkeypatch.setattr(ring, "_validate_header", simulate_concurrent_torn_write)
+    with pytest.raises(ObservationEvictedError):
+        ring.read(handle)

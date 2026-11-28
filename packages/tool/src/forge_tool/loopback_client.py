@@ -12,13 +12,14 @@ reported as stopped once the Gateway has confirmed a real ``cancelled`` or
 from __future__ import annotations
 
 import asyncio
+import codecs
 import contextlib
 import json
 import math
 import ssl
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Self
 from urllib.parse import urlsplit
 
 DEFAULT_BASE_URL = "http://127.0.0.1:9001"
@@ -136,7 +137,7 @@ class LoopbackResponse:
         else:
             self._body = b""
 
-    async def __aenter__(self) -> LoopbackResponse:
+    async def __aenter__(self) -> Self:
         return self
 
     async def __aexit__(self, *exc_info: object) -> None:
@@ -158,21 +159,34 @@ class LoopbackResponse:
             for line in text.splitlines():
                 yield line
             return
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         if hasattr(self._stream_chunks, "__aiter__"):
             async for chunk in self._stream_chunks:  # type: ignore[union-attr]
-                piece = chunk.decode("utf-8", errors="replace") if isinstance(chunk, bytes) else chunk
+                piece = (
+                    decoder.decode(chunk, final=False)
+                    if isinstance(chunk, bytes)
+                    else decoder.decode(b"", final=True) + chunk
+                )
                 buffer += piece
                 while "\n" in buffer:
                     line, buffer = buffer.split("\n", 1)
                     yield line.rstrip("\r")
         else:
             for chunk in self._stream_chunks:
-                piece = chunk.decode("utf-8", errors="replace") if isinstance(chunk, bytes) else chunk
+                piece = (
+                    decoder.decode(chunk, final=False)
+                    if isinstance(chunk, bytes)
+                    else decoder.decode(b"", final=True) + chunk
+                )
                 buffer += piece
                 while "\n" in buffer:
                     line, buffer = buffer.split("\n", 1)
                     yield line.rstrip("\r")
                 await asyncio.sleep(0)
+        buffer += decoder.decode(b"", final=True)
+        while "\n" in buffer:
+            line, buffer = buffer.split("\n", 1)
+            yield line.rstrip("\r")
         if buffer:
             yield buffer.rstrip("\r")
 
@@ -229,41 +243,61 @@ class _StdlibSocketTransport:
         timeout_s: float,
         stream: bool = False,
     ) -> LoopbackResponse:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_s
+
+        def _remaining() -> float:
+            rem = deadline - loop.time()
+            if rem <= 0.0:
+                raise TimeoutError(f"request timed out: {request.url.raw}")
+            return rem
+
         ssl_ctx = ssl.create_default_context() if request.url.scheme == "https" else None
         try:
             reader, writer = await asyncio.wait_for(
                 asyncio.open_connection(request.url.host, request.url.port, ssl=ssl_ctx),
-                timeout=timeout_s,
+                timeout=_remaining(),
             )
         except TimeoutError as exc:
             raise LoopbackTimeoutError(f"connect timed out: {request.url.raw}") from exc
         except OSError as exc:
             raise LoopbackTransportError(str(exc)) from exc
 
-        host_header = (
-            request.url.host
-            if request.url.port in (80, 443)
-            else f"{request.url.host}:{request.url.port}"
-        )
-        wire_headers = {
-            "host": host_header,
-            "connection": "close",
-            **request.headers,
-        }
-        if request.content:
-            wire_headers.setdefault("content-length", str(len(request.content)))
-        head_lines = [f"{request.method} {request.url.target} HTTP/1.1"]
-        for key, val in wire_headers.items():
-            head_lines.append(f"{key}: {val}")
-        raw_head = ("\r\n".join(head_lines) + "\r\n\r\n").encode("latin-1")
-
         try:
+            host_fmt = (
+                f"[{request.url.host}]"
+                if ":" in request.url.host and not request.url.host.startswith("[")
+                else request.url.host
+            )
+            default_port = 443 if request.url.scheme == "https" else 80
+            host_header = (
+                host_fmt
+                if request.url.port == default_port
+                else f"{host_fmt}:{request.url.port}"
+            )
+            lowered_headers = {str(k).lower(): str(v) for k, v in request.headers.items()}
+            wire_headers = {
+                "host": host_header,
+                "connection": "close",
+                **lowered_headers,
+            }
+            if (
+                request.content or request.method.upper() in {"POST", "PUT", "PATCH"}
+            ) and "transfer-encoding" not in wire_headers:
+                wire_headers.setdefault(
+                    "content-length", str(len(request.content or b""))
+                )
+            head_lines = [f"{request.method} {request.url.target} HTTP/1.1"]
+            for key, val in wire_headers.items():
+                head_lines.append(f"{key}: {val}")
+            raw_head = ("\r\n".join(head_lines) + "\r\n\r\n").encode("latin-1")
+
             writer.write(raw_head)
             if request.content:
                 writer.write(request.content)
-            await asyncio.wait_for(writer.drain(), timeout=timeout_s)
+            await asyncio.wait_for(writer.drain(), timeout=_remaining())
 
-            status_line = await asyncio.wait_for(reader.readline(), timeout=timeout_s)
+            status_line = await asyncio.wait_for(reader.readline(), timeout=_remaining())
             if not status_line:
                 raise LoopbackTransportError("empty HTTP status line from gateway")
             parts = status_line.decode("latin-1", errors="replace").strip().split(None, 2)
@@ -273,8 +307,10 @@ class _StdlibSocketTransport:
 
             resp_headers: dict[str, str] = {}
             while True:
-                hline = await asyncio.wait_for(reader.readline(), timeout=timeout_s)
-                if hline in (b"\r\n", b"\n", b""):
+                hline = await asyncio.wait_for(reader.readline(), timeout=_remaining())
+                if not hline:
+                    raise LoopbackTransportError("truncated HTTP headers from gateway")
+                if hline in (b"\r\n", b"\n"):
                     break
                 decoded = hline.decode("latin-1", errors="replace").rstrip("\r\n")
                 name, sep, value = decoded.partition(":")
@@ -298,21 +334,32 @@ class _StdlibSocketTransport:
 
             body = await asyncio.wait_for(
                 _read_full_body(reader, resp_headers, chunked=chunked),
-                timeout=timeout_s,
+                timeout=_remaining(),
             )
             writer.close()
             with contextlib.suppress(Exception):
                 await writer.wait_closed()
             return LoopbackResponse(status_code, content=body, headers=resp_headers)
+        except LoopbackTimeoutError:
+            writer.close()
+            raise
         except TimeoutError as exc:
             writer.close()
             raise LoopbackTimeoutError(f"request timed out: {request.url.raw}") from exc
         except LoopbackTransportError:
             writer.close()
             raise
-        except OSError as exc:
+        except (
+            asyncio.IncompleteReadError,
+            asyncio.LimitOverrunError,
+            ValueError,
+            OSError,
+        ) as exc:
             writer.close()
             raise LoopbackTransportError(str(exc)) from exc
+        except BaseException:
+            writer.close()
+            raise
 
 
 async def _read_full_body(
@@ -321,17 +368,31 @@ async def _read_full_body(
     *,
     chunked: bool,
 ) -> bytes:
-    if chunked:
-        chunks: list[bytes] = []
-        async for piece in _iter_socket_chunks(reader, chunked=True):
-            chunks.append(piece)
-        return b"".join(chunks)
-    if "content-length" in headers:
-        length = int(headers["content-length"])
-        if length <= 0:
-            return b""
-        return await reader.readexactly(length)
-    return await reader.read()
+    try:
+        if chunked:
+            chunks: list[bytes] = []
+            async for piece in _iter_socket_chunks(reader, chunked=True):
+                chunks.append(piece)
+            return b"".join(chunks)
+        if "content-length" in headers:
+            length = int(headers["content-length"])
+            if length < 0:
+                raise ValueError(f"negative content-length: {length}")
+            if length == 0:
+                return b""
+            return await reader.readexactly(length)
+        return await reader.read()
+    except (LoopbackTimeoutError, TimeoutError):
+        raise
+    except LoopbackTransportError:
+        raise
+    except (
+        asyncio.IncompleteReadError,
+        asyncio.LimitOverrunError,
+        ValueError,
+        OSError,
+    ) as exc:
+        raise LoopbackTransportError(str(exc)) from exc
 
 
 async def _iter_socket_chunks(
@@ -342,16 +403,21 @@ async def _iter_socket_chunks(
             while True:
                 size_line = await reader.readline()
                 if not size_line:
-                    break
+                    raise LoopbackTransportError("truncated chunked HTTP response")
                 token = size_line.split(b";", 1)[0].strip()
-                if not token:
-                    continue
                 size = int(token, 16)
+                if size < 0:
+                    raise ValueError(f"negative chunk size: {size}")
                 if size == 0:
-                    await reader.readline()
+                    while True:
+                        trailer_line = await reader.readline()
+                        if trailer_line in (b"\r\n", b"\n", b""):
+                            break
                     break
                 data = await reader.readexactly(size)
-                await reader.readexactly(2)
+                crlf = await reader.readexactly(2)
+                if crlf != b"\r\n":
+                    raise LoopbackTransportError("malformed chunk terminator")
                 yield data
         else:
             while True:
@@ -359,14 +425,23 @@ async def _iter_socket_chunks(
                 if not chunk:
                     break
                 yield chunk
-    except (asyncio.IncompleteReadError, OSError) as exc:
+    except (LoopbackTimeoutError, TimeoutError):
+        raise
+    except LoopbackTransportError:
+        raise
+    except (
+        asyncio.IncompleteReadError,
+        asyncio.LimitOverrunError,
+        ValueError,
+        OSError,
+    ) as exc:
         raise LoopbackTransportError(str(exc)) from exc
 
 
 def _is_transport_timeout(exc: BaseException) -> bool:
     if isinstance(exc, (LoopbackTimeoutError, TimeoutError)):
         return True
-    return type(exc).__name__.endswith("TimeoutException") or "Timeout" in type(exc).__mro__[0].__name__
+    return any("Timeout" in cls.__name__ for cls in type(exc).__mro__)
 
 
 def _is_transport_error(exc: BaseException) -> bool:
@@ -521,7 +596,7 @@ def _event_is_set(stop_event: object) -> bool:
     if callable(is_set):
         try:
             return bool(is_set())
-        except Exception:
+        except Exception:  # noqa: BLE001
             return False
     if callable(stop_event):
         return bool(stop_event())
@@ -603,7 +678,7 @@ class GatewayLoopbackClient:
 
     # ------------------------------------------------------------ life cycle
 
-    async def __aenter__(self) -> GatewayLoopbackClient:
+    async def __aenter__(self) -> Self:
         self.open()
         return self
 
@@ -962,7 +1037,10 @@ class GatewayLoopbackClient:
             use_sse=use_sse,
         )
         confirmed_phase = phase_hint
+        resolve_deadline = deadline
         if phase_hint in ("stop", "deadline"):
+            cancel_deadline = loop.time() + cancel_budget_s
+            resolve_deadline = max(deadline, cancel_deadline)
             confirmed_phase = await self._cancel_and_confirm(
                 invocation_id,
                 cancel_timeout_s=cancel_budget_s,
@@ -985,7 +1063,11 @@ class GatewayLoopbackClient:
                     code="FORGE_TOOL_INVOKE_TIMEOUT",
                     payload={"invocation_id": invocation_id, "phase": confirmed_phase},
                 )
-        return await self._resolve_terminal(invocation_id, phase_hint=confirmed_phase)
+        return await self._resolve_terminal(
+            invocation_id,
+            phase_hint=confirmed_phase,
+            timeout_s=resolve_deadline - loop.time(),
+        )
 
     async def _dispatch(
         self, route: _Route, body: Mapping[str, Any], budget_s: float
@@ -1012,7 +1094,16 @@ class GatewayLoopbackClient:
                 payload=self._payload_or_empty(response),
                 code=_DISPATCH_TRANSPORT_CODE,
             )
-        payload = self._json(response)
+        try:
+            payload = self._json(response)
+        except GatewayError as exc:
+            if response.status_code == _HTTP_ACCEPTED:
+                raise GatewayOutcomeUnknown(
+                    f"action dispatch returned an unreadable 202 response: {exc}",
+                    status_code=response.status_code,
+                    code=_UNCONFIRMED_CODE,
+                ) from exc
+            raise
         if response.status_code >= 400:
             raise self._error_from_payload(payload, response.status_code)
         if response.status_code != _HTTP_ACCEPTED:
@@ -1061,7 +1152,9 @@ class GatewayLoopbackClient:
     async def _stream_terminal(
         self, invocation_id: str, *, deadline: float, stop_event: object | None
     ) -> str | None:
-        stream_task = asyncio.ensure_future(self._consume_events(invocation_id))
+        stream_task = asyncio.ensure_future(
+            self._consume_events(invocation_id, deadline=deadline)
+        )
         watch_task = asyncio.ensure_future(self._watch(stop_event, deadline))
         try:
             await asyncio.wait(
@@ -1078,12 +1171,21 @@ class GatewayLoopbackClient:
                 return result
         return None
 
-    async def _consume_events(self, invocation_id: str) -> str | None:
+    async def _consume_events(
+        self, invocation_id: str, *, deadline: float | None = None
+    ) -> str | None:
         path = f"/invocations/{invocation_id}/events"
+        timeout_s: float | None = None
+        if deadline is not None:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0.0:
+                return None
+            timeout_s = remaining
         try:
             manager = await self._request(
                 "GET",
                 path,
+                timeout_s=timeout_s,
                 headers={"accept": "text/event-stream"},
                 stream=True,
             )
@@ -1097,7 +1199,7 @@ class GatewayLoopbackClient:
                     if phase is not None:
                         return phase
         except Exception as exc:
-            if _is_transport_error(exc):
+            if _is_transport_error(exc) or _is_transport_timeout(exc):
                 return None
             raise
         return None
@@ -1125,16 +1227,17 @@ class GatewayLoopbackClient:
         while True:
             if _event_is_set(stop_event):
                 return "stop"
-            if loop.time() >= deadline:
+            remaining = deadline - loop.time()
+            if remaining <= 0.0:
                 return "deadline"
             try:
-                status = await self._fetch_status(invocation_id)
+                status = await self._fetch_status(invocation_id, timeout_s=remaining)
             except GatewayError as exc:
                 if (exc.status_code or 0) < 500:
                     raise
                 status = {}
             except Exception as exc:
-                if not _is_transport_error(exc):
+                if not (_is_transport_error(exc) or _is_transport_timeout(exc)):
                     raise
                 status = {}
             if status is None:
@@ -1145,7 +1248,10 @@ class GatewayLoopbackClient:
             phase = status.get("phase")
             if phase in _TERMINAL_PHASES:
                 return str(phase)
-            await asyncio.sleep(poll_interval_s)
+            sleep_budget = deadline - loop.time()
+            if sleep_budget <= 0.0:
+                return "deadline"
+            await asyncio.sleep(min(poll_interval_s, sleep_budget))
 
     # --------------------------------------------------------- confirmation
 
@@ -1154,24 +1260,31 @@ class GatewayLoopbackClient:
     ) -> str | None:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + cancel_timeout_s
-        try:
-            response = await self._request(
-                "POST", f"/invocations/{invocation_id}/cancel", timeout_s=cancel_timeout_s
-            )
-            if _cancel_is_unsupported(response):
-                await self._stop_session(invocation_id, timeout_s=cancel_timeout_s)
-        except Exception as exc:
-            if not _is_transport_error(exc):
-                raise
-        while True:
+        remaining = deadline - loop.time()
+        if remaining > 0.0:
             try:
-                status = await self._fetch_status(invocation_id)
+                response = await self._request(
+                    "POST", f"/invocations/{invocation_id}/cancel", timeout_s=remaining
+                )
+                if _cancel_is_unsupported(response):
+                    stop_remaining = deadline - loop.time()
+                    if stop_remaining > 0.0:
+                        await self._stop_session(invocation_id, timeout_s=stop_remaining)
+            except Exception as exc:
+                if not (_is_transport_error(exc) or _is_transport_timeout(exc)):
+                    raise
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0.0:
+                return None
+            try:
+                status = await self._fetch_status(invocation_id, timeout_s=remaining)
             except GatewayError as exc:
                 if (exc.status_code or 0) < 500:
                     raise
                 status = {}
             except Exception as exc:
-                if not _is_transport_error(exc):
+                if not (_is_transport_error(exc) or _is_transport_timeout(exc)):
                     raise
                 status = {}
             if status is None:
@@ -1179,9 +1292,10 @@ class GatewayLoopbackClient:
             phase = status.get("phase")
             if phase in _TERMINAL_PHASES:
                 return str(phase)
-            if loop.time() >= deadline:
+            sleep_budget = deadline - loop.time()
+            if sleep_budget <= 0.0:
                 return None
-            await asyncio.sleep(poll_interval_s)
+            await asyncio.sleep(min(poll_interval_s, sleep_budget))
 
     async def _stop_session(self, invocation_id: str, *, timeout_s: float) -> None:
         try:
@@ -1189,11 +1303,15 @@ class GatewayLoopbackClient:
                 "POST", f"/invocations/{invocation_id}/stop", timeout_s=timeout_s
             )
         except Exception as exc:
-            if not _is_transport_error(exc):
+            if not (_is_transport_error(exc) or _is_transport_timeout(exc)):
                 raise
 
-    async def _fetch_status(self, invocation_id: str) -> dict[str, Any] | None:
-        response = await self._request("GET", f"/invocations/{invocation_id}")
+    async def _fetch_status(
+        self, invocation_id: str, *, timeout_s: float | None = None
+    ) -> dict[str, Any] | None:
+        response = await self._request(
+            "GET", f"/invocations/{invocation_id}", timeout_s=timeout_s
+        )
         if response.status_code == _HTTP_NOT_FOUND:
             return None
         payload = self._json(response)
@@ -1202,9 +1320,11 @@ class GatewayLoopbackClient:
         data = payload.get("data")
         return dict(data) if isinstance(data, Mapping) else None
 
-    async def _fetch_result(self, invocation_id: str) -> dict[str, Any] | None:
+    async def _fetch_result(
+        self, invocation_id: str, *, timeout_s: float | None = None
+    ) -> dict[str, Any] | None:
         response = await self._request(
-            "GET", f"/invocations/{invocation_id}/result"
+            "GET", f"/invocations/{invocation_id}/result", timeout_s=timeout_s
         )
         if response.status_code == _HTTP_NOT_FOUND:
             return None
@@ -1218,9 +1338,46 @@ class GatewayLoopbackClient:
         return dict(result) if isinstance(result, Mapping) else None
 
     async def _resolve_terminal(
-        self, invocation_id: str, *, phase_hint: str | None = None
+        self,
+        invocation_id: str,
+        *,
+        phase_hint: str | None = None,
+        timeout_s: float | None = None,
     ) -> dict[str, Any]:
-        status = await self._fetch_status(invocation_id)
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout_s is None else loop.time() + timeout_s
+
+        def _step_timeout() -> float | None:
+            if deadline is None:
+                return None
+            rem = deadline - loop.time()
+            if rem <= 0.0:
+                raise GatewayOutcomeUnknown(
+                    f"timed out while confirming terminal state of invocation {invocation_id!r}",
+                    code=_UNCONFIRMED_CODE,
+                )
+            return rem
+
+        try:
+            status = await self._fetch_status(invocation_id, timeout_s=_step_timeout())
+        except GatewayOutcomeUnknown:
+            raise
+        except GatewayError as exc:
+            if (exc.status_code or 0) >= 500 or (exc.status_code or 0) < 400:
+                raise GatewayOutcomeUnknown(
+                    f"failed to confirm status of invocation {invocation_id!r}: {exc}",
+                    status_code=exc.status_code,
+                    payload=exc.payload,
+                    code=_UNCONFIRMED_CODE,
+                ) from exc
+            raise
+        except Exception as exc:
+            if _is_transport_error(exc) or _is_transport_timeout(exc):
+                raise GatewayOutcomeUnknown(
+                    f"transport failed while confirming status of invocation {invocation_id!r}: {exc}",
+                    code=_UNCONFIRMED_CODE,
+                ) from exc
+            raise
         if status is None:
             raise GatewayOutcomeUnknown(
                 f"invocation {invocation_id!r} is no longer retained by the gateway",
@@ -1247,7 +1404,26 @@ class GatewayLoopbackClient:
                 payload=status,
                 code=_UNCONFIRMED_CODE,
             )
-        result = await self._fetch_result(invocation_id)
+        try:
+            result = await self._fetch_result(invocation_id, timeout_s=_step_timeout())
+        except GatewayOutcomeUnknown:
+            raise
+        except GatewayError as exc:
+            if (exc.status_code or 0) >= 500 or (exc.status_code or 0) < 400:
+                raise GatewayOutcomeUnknown(
+                    f"failed to confirm result of invocation {invocation_id!r}: {exc}",
+                    status_code=exc.status_code,
+                    payload=exc.payload,
+                    code=_UNCONFIRMED_CODE,
+                ) from exc
+            raise
+        except Exception as exc:
+            if _is_transport_error(exc) or _is_transport_timeout(exc):
+                raise GatewayOutcomeUnknown(
+                    f"transport failed while confirming result of invocation {invocation_id!r}: {exc}",
+                    code=_UNCONFIRMED_CODE,
+                ) from exc
+            raise
         if result is None:
             raise GatewayOutcomeUnknown(
                 f"invocation {invocation_id!r} has no retained terminal result",

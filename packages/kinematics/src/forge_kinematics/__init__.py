@@ -19,11 +19,18 @@ from .dls import DlsConfig, PinocchioDlsSolver
 from .model import KinematicGroup, KinematicsContext, RobotModel, RobotState
 from .protocol import KinematicsSolver
 from .request import IKRequest, StateValidator
-from .robust_ik import RobustIK, RobustIKConfig, RobustIKResult, rotation_log
+from .robust_ik import (
+    FULL_RANGE_SEED_INDEX,
+    RobustIK,
+    RobustIKConfig,
+    RobustIKResult,
+    rotation_log,
+)
 from .tree_buffer import KinematicTreeBuffer, StaleRobotStateError
 from .types import IKOptions, IKResult, IKStatus, PoseTarget
 
 __all__ = [
+    "FULL_RANGE_SEED_INDEX",
     "BoundedLeastSquaresConfig",
     "CalibratedFrameSpec",
     "CartesianLineResult",

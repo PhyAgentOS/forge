@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import bisect
 import importlib
+import itertools
 import math
 import time
 from collections import deque
@@ -21,6 +22,7 @@ from numbers import Real
 from typing import Any
 
 import numpy as np
+
 from .calibrated_frames import CalibratedFrameSpec
 
 try:
@@ -34,8 +36,8 @@ except ImportError:  # pragma: no cover
     pin = None
 
 _NS_PER_S = 1_000_000_000
-# ``robot_router`` forwards both 50 Hz CAN buses (``can0`` + ``can1``, each ticking on
-# ``dora/timer/millis/20``) as two ``proprio_state`` messages only a few hundred
+# A dual-bus controller gateway may forward two 50 Hz CAN buses (``can0`` + ``can1``,
+# each ticking on a 20 ms timer) as two proprioceptive state messages only a few hundred
 # microseconds apart. Differencing across that sub-millisecond gap amplifies a one-LSB
 # encoder toggle by ~100x, so a finite difference is always taken against a reference
 # sample at least half a servo period old.
@@ -568,10 +570,10 @@ class KinematicTreeBuffer:
         """Return whether every listed joint stayed still across the whole window.
 
         The window is anchored on the newest buffered sample, never on ``now_mono_ns``:
-        while ``robot_router`` forwards a 2.76 MB camera frame, the freshest proprio
-        state is legitimately 45-80 ms old under a 200 ms ``max_age_ns``, and slicing
-        ``[now - window, now]`` shrinks the covered span to ``60 ms - age`` and would
-        reject a completely still robot for want of samples.
+        while a sensor gateway serialises a multi-megabyte camera frame, the freshest
+        proprioceptive state is legitimately 45-80 ms old under a 200 ms ``max_age_ns``,
+        and slicing ``[now - window, now]`` shrinks the covered span to ``60 ms - age``
+        and would reject a completely still robot for want of samples.
         """
 
         names = tuple(joint_names)
@@ -601,10 +603,17 @@ class KinematicTreeBuffer:
             for sample in self._samples
             if horizon <= sample.received_mono_ns <= end
         )
-        if len(overlapping) == 1:
-            # The cadence may straddle the horizon (samples at 0 ms and 65 ms for a
-            # 60 ms window): keep the newest sample just before it, otherwise the
-            # covered span silently shrinks to a single frame.
+        # A hole wider than both the freshness tolerance and the certified window
+        # itself would mean the span was never observed continuously. Gaps inside the
+        # window are always narrower than the window, so this guard never rejects the
+        # denser cadence that a tighter ``max_age_ns`` legitimately permits.
+        cadence_limit = max(max_age, window)
+        if overlapping and overlapping[0].received_mono_ns > horizon:
+            # Whenever the earliest sample inside ``[horizon, end]`` landed strictly
+            # after ``horizon`` (regardless of how many burst samples arrived near
+            # ``end``), prepend the newest sample just before ``horizon`` so the full
+            # ``window_ns`` span is certified and ``stationary_since_ns`` is bounded by
+            # ``end - window_ns``.
             anchor = next(
                 (
                     sample
@@ -613,18 +622,17 @@ class KinematicTreeBuffer:
                 ),
                 None,
             )
-            if anchor is not None and end - anchor.received_mono_ns <= max_age:
-                overlapping = (anchor, overlapping[0])
+            if (
+                anchor is None
+                or overlapping[0].received_mono_ns - anchor.received_mono_ns > cadence_limit
+            ):
+                return False
+            overlapping = (anchor, *overlapping)
         if len(overlapping) < 2:
             return False
-        # A hole wider than both the freshness tolerance and the certified window
-        # itself would mean the span was never observed continuously. Gaps inside the
-        # window are always narrower than the window, so this guard never rejects the
-        # denser cadence that a tighter ``max_age_ns`` legitimately permits.
-        cadence_limit = max(max_age, window)
         if any(
             later.received_mono_ns - earlier.received_mono_ns > cadence_limit
-            for earlier, later in zip(overlapping, overlapping[1:], strict=False)
+            for earlier, later in itertools.pairwise(overlapping)
         ):
             return False
         return all(

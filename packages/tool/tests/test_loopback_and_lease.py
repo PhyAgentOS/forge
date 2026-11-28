@@ -10,32 +10,33 @@ from typing import Any
 
 import pytest
 from forge_tool import (
-    TOOL_ENDPOINT_PROTOCOL,
-    EndpointRegistryResponse,
-    ToolEndpointDescriptor,
-    ToolError,
-    ToolOperationDescriptor,
-    make_endpoint_registry_response_envelope,
-)
-
-from forge_tool import (
-    LoopbackRequest,
-    LoopbackResponse,
-    LoopbackTimeoutError,
-    MockLoopbackTransport,
     PRIMITIVE_CONVENTIONS,
     PRIMITIVE_ERROR_SPECS,
+    TOOL_ENDPOINT_PROTOCOL,
     EndpointLeaseManager,
+    EndpointRegistryResponse,
     GatewayError,
     GatewayLoopbackClient,
     GatewayOutcomeUnknown,
     GatewayStopped,
     GatewayTimeout,
+    LoopbackRequest,
+    LoopbackResponse,
+    LoopbackTimeoutError,
+    LoopbackTransportError,
+    LoopbackURL,
+    MockLoopbackTransport,
     PrimitiveErrorCode,
+    ToolEndpointDescriptor,
+    ToolEnvelope,
+    ToolError,
+    ToolOperationDescriptor,
     is_retryable,
+    make_endpoint_registry_response_envelope,
     primitive_error_spec,
     to_tool_error,
 )
+
 
 class _HttpxShim:
     Request = LoopbackRequest
@@ -218,10 +219,39 @@ def test_lease_withholds_renewal_when_a_probe_degrades() -> None:
     ready["value"] = False
     assert manager.poll(2.0) is None
     assert manager.is_ready is False
-    # The lease expires silently while renewals are withheld.
+    # The lease expires silently while renewals are withheld, even while still unready.
+    assert manager.poll(10.0) is None
+    assert manager.is_ready is False
+    assert manager.is_registered is False
+    assert manager.lease_expires_at is None
     ready["value"] = True
     assert manager.poll(10.0) is not None
     assert manager.is_registered is False
+
+
+def test_lease_invalid_ttl_backs_off_instead_of_busy_looping() -> None:
+    manager = EndpointLeaseManager(lease_descriptor(), "instance-1")
+    envelope = manager.poll(0.0)
+    assert envelope is not None
+    bad_ack = ToolEnvelope(
+        protocol=TOOL_ENDPOINT_PROTOCOL,
+        message_type="endpoint.registry.response",
+        request_id=envelope.request_id,
+        endpoint_id=envelope.endpoint_id,
+        endpoint_instance_id=envelope.endpoint_instance_id,
+        payload={
+            "operation": "register",
+            "status": "accepted",
+            "registry_revision": 1,
+            "lease_ttl_ms": 0,
+        },
+    )
+    assert manager.acknowledge(bad_ack, 1.0) is False
+    assert manager.is_registered is False
+    # Must back off for _RETRYABLE_RETRY_DELAY_S (0.2s) instead of re-sending at t=1.0.
+    assert manager.poll(1.0) is None
+    assert manager.poll(1.1) is None
+    assert manager.poll(1.2) is not None
 
 
 def test_lease_rejected_response_schedules_retry() -> None:
@@ -1428,11 +1458,371 @@ def test_stdlib_socket_transport_queries_and_streams_sse_over_loopback() -> None
 
         server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
         port = server.sockets[0].getsockname()[1]
+        async with server, GatewayLoopbackClient(f"http://127.0.0.1:{port}") as client:
+            q_out = await client.query("arm", "ping", {"x": 1})
+            assert q_out == {"pong": 42}
+            a_out = await client.run_action("robot.move", {"target": "home"})
+            assert a_out == {"moved": True}
+
+    asyncio.run(scenario())
+
+
+def test_aiter_lines_decodes_utf8_split_across_chunks() -> None:
+    text_line = "data: {\"label\":\"机械臂🤖状态\",\"type\":\"executor_completed\"}\r\n\r\n"
+    encoded = text_line.encode("utf-8")
+    # Split right inside both the 3-byte CJK character and the 4-byte emoji.
+    cjk_pos = encoded.index("臂".encode()) + 1
+    emoji_pos = encoded.index("🤖".encode()) + 2
+    chunks = [encoded[:cjk_pos], encoded[cjk_pos:emoji_pos], encoded[emoji_pos:]]
+
+    async def collect() -> tuple[list[str], list[str]]:
+        sync_resp = LoopbackResponse(200, stream_chunks=chunks)
+        sync_lines = [line async for line in sync_resp.aiter_lines()]
+
+        async def gen() -> Any:
+            for item in chunks:
+                yield item
+
+        async_resp = LoopbackResponse(200, stream_chunks=gen())
+        async_lines = [line async for line in async_resp.aiter_lines()]
+        return sync_lines, async_lines
+
+    sync_lines, async_lines = asyncio.run(collect())
+    expected = ['data: {"label":"机械臂🤖状态","type":"executor_completed"}', ""]
+    assert sync_lines == expected
+    assert async_lines == expected
+
+
+def test_is_transport_timeout_inspects_full_mro() -> None:
+    from forge_tool.loopback_client import _is_transport_timeout
+
+    class BaseTimeoutFailure(Exception):
+        pass
+
+    class LeafReadStall(BaseTimeoutFailure):
+        pass
+
+    assert _is_transport_timeout(LeafReadStall("stalled")) is True
+
+
+def test_socket_empty_body_post_sends_content_length_zero_and_ipv6_host() -> None:
+    seen_headers: dict[str, dict[str, str]] = {}
+
+    async def scenario() -> None:
+        cancelled = False
+
+        async def handle_client(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            nonlocal cancelled
+            req_line = (await reader.readline()).decode("latin-1").strip()
+            method, path, _ = req_line.split()
+            headers: dict[str, str] = {}
+            while True:
+                hline = await reader.readline()
+                if hline in (b"\r\n", b"\n", b""):
+                    break
+                k, _, v = hline.decode("latin-1").partition(":")
+                headers[k.strip().lower()] = v.strip()
+            content_len = int(headers.get("content-length", "0"))
+            if content_len > 0:
+                await reader.readexactly(content_len)
+            seen_headers[f"{method} {path}"] = headers
+
+            if path == "/tools/arm/move:invoke":
+                body = b'{"ok":true,"data":{"invocation_id":"inv-cl0"}}'
+                writer.write(
+                    b"HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\n"
+                    + f"Content-Length: {len(body)}\r\n\r\n".encode("latin-1")
+                    + body
+                )
+            elif path == "/invocations/inv-cl0/cancel":
+                body = b'{"ok":true,"data":{"invocation_id":"inv-cl0","cancel_status":"unsupported"}}'
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    + f"Content-Length: {len(body)}\r\n\r\n".encode("latin-1")
+                    + body
+                )
+            elif path == "/invocations/inv-cl0/stop":
+                cancelled = True
+                body = b'{"ok":true,"data":{"invocation_id":"inv-cl0","stop_status":"requested"}}'
+                writer.write(
+                    b"HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\n"
+                    + f"Content-Length: {len(body)}\r\n\r\n".encode("latin-1")
+                    + body
+                )
+            elif path == "/invocations/inv-cl0":
+                phase = "stopped" if cancelled else "running"
+                body = json.dumps({"ok": True, "data": {"phase": phase}}).encode("utf-8")
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    + f"Content-Length: {len(body)}\r\n\r\n".encode("latin-1")
+                    + body
+                )
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        stop_event = asyncio.Event()
+        stop_event.set()
+        async with server, GatewayLoopbackClient(f"http://127.0.0.1:{port}") as client:
+            with pytest.raises(GatewayStopped):
+                await client.run_action(
+                    ("arm", "move"),
+                    {},
+                    stop_event=stop_event,
+                    use_sse=False,
+                    timeout_s=2.0,
+                    cancel_timeout_s=1.0,
+                    poll_interval_s=0.005,
+                )
+
+        assert seen_headers["POST /invocations/inv-cl0/cancel"]["content-length"] == "0"
+        assert seen_headers["POST /invocations/inv-cl0/stop"]["content-length"] == "0"
+
+        # Also check bracketed IPv6 Host header formatting when ::1 loopback is available.
+        try:
+            v6_server = await asyncio.start_server(handle_client, "::1", 0)
+        except OSError:
+            return
+        v6_port = v6_server.sockets[0].getsockname()[1]
+        async with v6_server:
+            from forge_tool.loopback_client import _StdlibSocketTransport
+
+            transport = _StdlibSocketTransport()
+            req = LoopbackRequest(
+                "POST",
+                LoopbackURL.parse(f"http://[::1]:{v6_port}", "/invocations/inv-cl0/cancel"),
+                headers={},
+            )
+            resp = await transport.send(req, timeout_s=2.0)
+            assert resp.status_code == 200
+            assert seen_headers["POST /invocations/inv-cl0/cancel"]["host"] == f"[::1]:{v6_port}"
+
+    asyncio.run(scenario())
+
+
+def test_socket_mid_body_disconnect_and_truncated_chunked_stream() -> None:
+    from forge_tool.loopback_client import _StdlibSocketTransport
+
+    async def scenario() -> None:
+        async def handle_client(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            req_line = (await reader.readline()).decode("latin-1").strip()
+            _method, path, _ = req_line.split()
+            content_len = 0
+            while True:
+                hline = await reader.readline()
+                if hline in (b"\r\n", b"\n", b""):
+                    break
+                k, _, v = hline.decode("latin-1").partition(":")
+                if k.strip().lower() == "content-length":
+                    content_len = int(v.strip())
+            if content_len > 0:
+                await reader.readexactly(content_len)
+
+            if path == "/tools/arm/midbody:invoke":
+                # Advertise 120 bytes on 202 Accepted, send partial body, and disconnect.
+                writer.write(
+                    b"HTTP/1.1 202 Accepted\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Content-Length: 120\r\n\r\n"
+                    b'{"ok":true,"data":'
+                )
+            elif path == "/chunked-truncated":
+                # Send one valid chunk and close without terminating 0\r\n\r\n.
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Transfer-Encoding: chunked\r\n\r\n"
+                    b"7\r\n{\"a\":1}\r\n"
+                )
+            elif path == "/chunked-trailers":
+                payload = b'{"ok":true}'
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Transfer-Encoding: chunked\r\n\r\n"
+                    + f"{len(payload):x}\r\n".encode("latin-1")
+                    + payload
+                    + b"\r\n0\r\nX-Checksum: deadbeef\r\n\r\n"
+                )
+            elif path == "/tools/arm/chunked_act:invoke":
+                writer.write(
+                    b"HTTP/1.1 202 Accepted\r\n"
+                    b"Transfer-Encoding: chunked\r\n\r\n"
+                    b"8\r\n{\"ok\":tr\r\n"
+                )
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        base = f"http://127.0.0.1:{port}"
         async with server:
-            async with GatewayLoopbackClient(f"http://127.0.0.1:{port}") as client:
-                q_out = await client.query("arm", "ping", {"x": 1})
-                assert q_out == {"pong": 42}
-                a_out = await client.run_action("robot.move", {"target": "home"})
-                assert a_out == {"moved": True}
+            async with GatewayLoopbackClient(base) as client:
+                with pytest.raises(GatewayOutcomeUnknown) as mid_err:
+                    await client.run_action(("arm", "midbody"), {}, timeout_s=2.0)
+                assert mid_err.value.retryable is False
+
+                with pytest.raises(GatewayOutcomeUnknown) as chunk_act_err:
+                    await client.run_action(("arm", "chunked_act"), {}, timeout_s=2.0)
+                assert chunk_act_err.value.retryable is False
+
+            transport = _StdlibSocketTransport()
+            with pytest.raises(LoopbackTransportError, match="truncated chunked"):
+                await transport.send(
+                    LoopbackRequest("GET", LoopbackURL.parse(base, "/chunked-truncated"), {}),
+                    timeout_s=2.0,
+                )
+
+            ok_resp = await transport.send(
+                LoopbackRequest("GET", LoopbackURL.parse(base, "/chunked-trailers"), {}),
+                timeout_s=2.0,
+            )
+            assert ok_resp.json() == {"ok": True}
+
+    asyncio.run(scenario())
+
+
+def test_socket_resolve_terminal_disconnect_and_utf8_chunk_split_sse() -> None:
+    async def scenario() -> None:
+        async def handle_client(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            req_line = (await reader.readline()).decode("latin-1").strip()
+            _method, path, _ = req_line.split()
+            content_len = 0
+            while True:
+                hline = await reader.readline()
+                if hline in (b"\r\n", b"\n", b""):
+                    break
+                k, _, v = hline.decode("latin-1").partition(":")
+                if k.strip().lower() == "content-length":
+                    content_len = int(v.strip())
+            if content_len > 0:
+                await reader.readexactly(content_len)
+
+            if path == "/tools/arm/drop_result:invoke":
+                body = b'{"ok":true,"data":{"invocation_id":"inv-drop"}}'
+                writer.write(
+                    b"HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\n"
+                    + f"Content-Length: {len(body)}\r\n\r\n".encode("latin-1")
+                    + body
+                )
+            elif path == "/invocations/inv-drop/events":
+                # Split a multi-byte UTF-8 SSE payload across two chunk writes.
+                sse_bytes = (
+                    'data: {"note":"状态完成🤖","type":"executor_completed"}\n\n'
+                ).encode()
+                split_idx = sse_bytes.index("态".encode()) + 1
+                first, second = sse_bytes[:split_idx], sse_bytes[split_idx:]
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: text/event-stream\r\n"
+                    b"Transfer-Encoding: chunked\r\n\r\n"
+                    + f"{len(first):x}\r\n".encode("latin-1")
+                    + first
+                    + b"\r\n"
+                )
+                await writer.drain()
+                await asyncio.sleep(0.005)
+                writer.write(
+                    f"{len(second):x}\r\n".encode("latin-1")
+                    + second
+                    + b"\r\n0\r\n\r\n"
+                )
+            elif path == "/invocations/inv-drop":
+                body = b'{"ok":true,"data":{"phase":"completed"}}'
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    + f"Content-Length: {len(body)}\r\n\r\n".encode("latin-1")
+                    + body
+                )
+            elif path == "/invocations/inv-drop/result":
+                # Abrupt disconnect while fetching terminal result -> GatewayOutcomeUnknown!
+                writer.close()
+                await writer.wait_closed()
+                return
+
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        async with server, GatewayLoopbackClient(f"http://127.0.0.1:{port}") as client:
+            with pytest.raises(GatewayOutcomeUnknown) as exc_info:
+                await client.run_action(("arm", "drop_result"), {}, timeout_s=2.0)
+            assert exc_info.value.code == "OUTCOME_UNKNOWN"
+            assert exc_info.value.retryable is False
+
+    asyncio.run(scenario())
+
+
+def test_socket_task_cancellation_closes_client_socket_cleanly_and_shares_deadline() -> None:
+    from forge_tool.loopback_client import _StdlibSocketTransport
+
+    async def scenario() -> None:
+        accepted = asyncio.Event()
+        client_closed = asyncio.Event()
+
+        async def handle_client(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            req_line = (await reader.readline()).decode("latin-1").strip()
+            _method, path, _ = req_line.split()
+            while True:
+                hline = await reader.readline()
+                if hline in (b"\r\n", b"\n", b""):
+                    break
+            if path == "/hang":
+                accepted.set()
+                try:
+                    # Wait for the cancelled client to close its socket (EOF).
+                    while await reader.read(256):
+                        pass
+                    client_closed.set()
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+            elif path == "/trickle-headers":
+                writer.write(b"HTTP/1.1 200 OK\r\n")
+                await writer.drain()
+                for idx in range(5):
+                    await asyncio.sleep(0.03)
+                    writer.write(f"X-Step-{idx}: {idx}\r\n".encode("latin-1"))
+                    await writer.drain()
+                writer.close()
+                await writer.wait_closed()
+
+        server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        base = f"http://127.0.0.1:{port}"
+        transport = _StdlibSocketTransport()
+        async with server:
+            task = asyncio.create_task(
+                transport.send(
+                    LoopbackRequest("GET", LoopbackURL.parse(base, "/hang"), {}),
+                    timeout_s=5.0,
+                )
+            )
+            await asyncio.wait_for(accepted.wait(), timeout=1.0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await asyncio.wait_for(client_closed.wait(), timeout=1.0)
+
+            # Each header arrives in 30ms (< 80ms), but 5 headers take 150ms (> 80ms):
+            # shared deadline must trigger LoopbackTimeoutError instead of multiplying budget.
+            with pytest.raises(LoopbackTimeoutError):
+                await transport.send(
+                    LoopbackRequest(
+                        "GET", LoopbackURL.parse(base, "/trickle-headers"), {}
+                    ),
+                    timeout_s=0.08,
+                )
 
     asyncio.run(scenario())

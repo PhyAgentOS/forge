@@ -5,12 +5,11 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import numpy as np
 import pytest
-from forge_msgs import JointState, Pose
-
 from forge_kinematics import (
     CalibratedFrameSpec,
     KinematicTreeBuffer,
@@ -23,7 +22,9 @@ from forge_kinematics import (
     quat_xyzw_to_matrix,
     so3_angle_rad,
 )
+from forge_msgs import JointState, Pose
 
+REPO_ROOT = Path(__file__).resolve().parents[3]
 JOINT_NAMES = tuple(f"joint{i}" for i in range(1, 7))
 BASE_FRAME = "arm_base"
 TIP_FRAME = "tcp"
@@ -221,6 +222,59 @@ def test_load_calibrated_frames_from_mappings() -> None:
     assert from_mapping == from_single
     with pytest.raises(ValueError):
         load_calibrated_frames([entry, dict(entry)])
+
+
+def test_calibrated_frame_normalizes_negative_zero_and_freezes_metadata() -> None:
+    neg_zero_delta = np.eye(4, dtype=np.float64)
+    neg_zero_delta[0, 3] = -0.0
+    neg_zero_delta[1, 2] = -0.0
+    source_meta: dict[str, Any] = {"calibrated_at": "2026-11-28"}
+    spec_neg = CalibratedFrameSpec(
+        frame_id="cam",
+        parent_frame=BASE_FRAME,
+        nominal_from_urdf=False,
+        delta_matrix=neg_zero_delta,
+        residual_rms_mm=-0.0,
+        metadata=source_meta,
+    )
+    spec_pos = CalibratedFrameSpec(
+        frame_id="cam",
+        parent_frame=BASE_FRAME,
+        nominal_from_urdf=False,
+        delta_matrix=np.eye(4, dtype=np.float64),
+        residual_rms_mm=0.0,
+        metadata={"calibrated_at": "2026-11-28"},
+    )
+    assert spec_neg == spec_pos
+    assert hash(spec_neg) == hash(spec_pos)
+    assert spec_neg.delta_matrix.tobytes() == spec_pos.delta_matrix.tobytes()
+    assert isinstance(spec_neg.metadata, MappingProxyType)
+    source_meta["calibrated_at"] = "mutated"
+    assert spec_neg.metadata["calibrated_at"] == "2026-11-28"
+    with pytest.raises(TypeError):
+        spec_neg.metadata["extra"] = 1  # type: ignore[index]
+
+
+def test_load_calibrated_frames_from_repo_config_example(model: Any) -> None:
+    example_path = REPO_ROOT / "config.example.yaml"
+    assert example_path.is_file()
+    specs = load_calibrated_frames(example_path)
+    assert [spec.frame_id for spec in specs] == [
+        "cam_primary_optical",
+        "tcp",
+        "wrist_cam_optical",
+    ]
+    assert specs[0].nominal_from_urdf is False
+    assert specs[1].nominal_from_urdf is True
+    assert specs[2].parent_frame == "tcp"
+    assert all(isinstance(spec.metadata, MappingProxyType) for spec in specs)
+    buffer = KinematicTreeBuffer(model, specs)
+    buffer.update(joint_state(SEED), 1_000_000)
+    transform = buffer.lookup_transform(
+        BASE_FRAME, "wrist_cam_optical", now_mono_ns=1_000_000
+    )
+    assert transform.shape == (4, 4)
+    assert np.all(np.isfinite(transform))
 
 
 # ------------------------------------------------------------ KinematicTreeBuffer
@@ -589,7 +643,7 @@ def test_is_stationary_rejects_fast_motion(model: Any) -> None:
 def test_measured_angles_outside_urdf_limits_with_extra_proprio_joints(
     model: Any, group: Any
 ) -> None:
-    """Real Piper encoders rest a few milliradians outside the nominal limits.
+    """Real joint encoders may rest a few milliradians outside the nominal limits.
 
     ``can1`` reads ``joint2 = -0.0375`` and ``joint3 = +0.0265`` near home while
     the URDF declares ``joint2 >= 0`` and ``joint3 <= 0``; the proprioceptive
@@ -638,8 +692,8 @@ def test_measured_angles_outside_urdf_limits_with_extra_proprio_joints(
 def test_is_stationary_anchors_the_window_on_the_latest_sample(model: Any) -> None:
     """A fresh-but-old state must keep its whole 60 ms window.
 
-    ``robot_router`` serialises a 2.76 MB camera frame at 15 Hz, so the newest
-    proprio state is legitimately 45-80 ms old while ``max_age_ns`` (200 ms) still
+    A sensor gateway may serialise a multi-megabyte camera frame at 15 Hz, so the newest
+    proprioceptive state is legitimately 45-80 ms old while ``max_age_ns`` (200 ms) still
     certifies it as live. Anchoring the window on ``now_mono_ns`` shrinks the covered
     span to ``60 ms - age`` and rejects a completely still robot.
     """
@@ -721,8 +775,8 @@ def test_is_stationary_keeps_a_sample_straddling_the_window_horizon(model: Any) 
 def test_is_stationary_ignores_dual_bus_sub_millisecond_bursts(model: Any) -> None:
     """``can0`` + ``can1`` bursts 0.2 ms apart must not read as 0.1 rad/s.
 
-    Both Piper arms tick on ``dora/timer/millis/20``, so ``robot_router`` emits two
-    ``proprio_state`` messages ~0.2 ms apart every 20 ms. A one-LSB (0.001 deg)
+    Two 50 Hz CAN buses ticking on a 20 ms timer emit paired proprioceptive state
+    messages ~0.2 ms apart every 20 ms. A one-LSB (0.001 deg)
     encoder toggle differentiated across that 0.2 ms gap is amplified 100x, so the
     estimate is always taken against a reference at least 10 ms old.
     """
@@ -791,7 +845,63 @@ def test_is_stationary_ignores_dual_bus_sub_millisecond_bursts(model: Any) -> No
     )
 
 
-# ------------------------------------------- stationary_since_ns (M4 section 2.3.1)
+# ----------------------------------------------------- stationary_since_ns
+
+
+def test_is_stationary_rejects_moving_anchor_before_late_burst(model: Any) -> None:
+    """Multiple still samples clustered near ``end`` must still inspect the pre-horizon anchor."""
+
+    buffer = KinematicTreeBuffer(model)
+    buffer.update(
+        JointState(name=list(JOINT_NAMES), position=[0.0] * 6, velocity=[1.5] * 6),
+        0,
+    )
+    buffer.update(
+        JointState(name=list(JOINT_NAMES), position=[0.0] * 6, velocity=[0.0] * 6),
+        99_500_000,
+    )
+    buffer.update(
+        JointState(name=list(JOINT_NAMES), position=[0.0] * 6, velocity=[0.0] * 6),
+        100_000_000,
+    )
+
+    assert (
+        buffer.is_stationary(
+            JOINT_NAMES, now_mono_ns=100_000_000, window_ns=60_000_000
+        )
+        is False
+    )
+    assert (
+        buffer.stationary_since_ns(
+            JOINT_NAMES, now_mono_ns=100_000_000, window_ns=60_000_000
+        )
+        is None
+    )
+
+    settled = KinematicTreeBuffer(model)
+    settled.update(
+        JointState(name=list(JOINT_NAMES), position=[0.0] * 6, velocity=[0.0] * 6),
+        0,
+    )
+    settled.update(
+        JointState(name=list(JOINT_NAMES), position=[0.0] * 6, velocity=[0.0] * 6),
+        99_500_000,
+    )
+    settled.update(
+        JointState(name=list(JOINT_NAMES), position=[0.0] * 6, velocity=[0.0] * 6),
+        100_000_000,
+    )
+    assert (
+        settled.is_stationary(
+            JOINT_NAMES, now_mono_ns=100_000_000, window_ns=60_000_000
+        )
+        is True
+    )
+    since = settled.stationary_since_ns(
+        JOINT_NAMES, now_mono_ns=100_000_000, window_ns=60_000_000
+    )
+    assert since == 0
+    assert since <= 100_000_000 - 60_000_000
 
 
 def test_stationary_since_returns_the_earliest_unbroken_still_instant(model: Any) -> None:
@@ -932,7 +1042,7 @@ def test_stationary_since_rejects_an_empty_joint_list(model: Any) -> None:
 
 
 def test_neutral_transforms_resolve_calibrated_frames(model: Any) -> None:
-    """The neutral-configuration lookup is what resolves the M4 hand-eye transform."""
+    """The neutral-configuration lookup resolves rigid wrist hand-eye transforms."""
 
     wrist = np.eye(4, dtype=np.float64)
     wrist[:3, 3] = np.array([0.02, -0.02, 0.03], dtype=np.float64)

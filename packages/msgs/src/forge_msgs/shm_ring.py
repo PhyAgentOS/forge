@@ -3,8 +3,10 @@
 Control-plane messages only carry a small :class:`ObservationHandle`; the point
 cloud itself lives in a fixed-size ``/dev/shm`` ring of Arrow IPC record
 batches. The writer uses the classic seqlock protocol (odd sequence while
-writing, even sequence when committed) and the reader re-validates the header
-after copying, so a torn frame or a wrapped-around slot can never be returned
+writing, even sequence when committed). Python :meth:`ShmObservationRing.read`
+copies the slot bytes, re-validates the seqlock header before decoding, and
+materializes standalone owned NumPy arrays rather than zero-copy shared-memory
+views, so a torn frame or a wrapped-around slot can never be decoded or returned
 as valid data.
 """
 
@@ -20,7 +22,7 @@ from dataclasses import dataclass
 from multiprocessing import resource_tracker
 from multiprocessing.shared_memory import SharedMemory
 from numbers import Integral, Real
-from typing import Any
+from typing import Any, Self
 
 import numpy as np
 import pyarrow as pa
@@ -336,9 +338,9 @@ class ShmObservationRing:
         requested = self._slot_count * self._slot_bytes
         # A reader attaches to a segment somebody else owns. The attach still registers that
         # name with ``multiprocessing.resource_tracker``, whose exit hook unlinks every
-        # registration it is still holding: a short-lived reader (``grasp_synthesizer``
-        # attaching with ``create=False``) would therefore delete the running writer's ring
-        # and print ``There appear to be 1 leaked shared_memory objects`` at shutdown.
+        # registration it is still holding: a short-lived reader (for example a downstream
+        # consumer attaching with ``create=False``) would therefore delete the running writer's
+        # ring and print ``There appear to be 1 leaked shared_memory objects`` at shutdown.
         # Forgetting the registration for every non-owning handle is what keeps a reader
         # side-effect free. The one exception is a name this same process created: the
         # tracker holds a single registration per name, so dropping it here would take the
@@ -499,7 +501,7 @@ class ShmObservationRing:
     # ------------------------------------------------------------------- read
 
     def read(self, handle: ObservationHandle) -> ObservationData:
-        """Return a standalone copy of the referenced observation."""
+        """Snapshot, seqlock-verify, and decode an owned copy of the referenced observation."""
 
         if not isinstance(handle, ObservationHandle):
             raise TypeError("handle must be an ObservationHandle")
@@ -516,12 +518,12 @@ class ShmObservationRing:
         self._validate_header(handle, offset, sequence, epoch, captured, length, checksum)
         body = offset + _HEADER_SIZE
         payload = bytes(buffer[body : body + length])
-        observation = _decode(payload)
         sequence_after, epoch_after = _HEADER.unpack_from(buffer, offset)[:2]
         if sequence_after != sequence or epoch_after != epoch:
             raise ObservationEvictedError(
                 f"slot {handle.slot_index} was overwritten while it was being read"
             )
+        observation = _decode(payload)
         if observation.point_count != handle.point_count:
             raise ObservationEvictedError(
                 f"slot {handle.slot_index} holds {observation.point_count} points, "
@@ -579,7 +581,7 @@ class ShmObservationRing:
         finally:
             _OWNED_SEGMENTS.discard(self._shm_name)
 
-    def __enter__(self) -> ShmObservationRing:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc_info: object) -> None:

@@ -6,9 +6,7 @@ import textwrap
 from pathlib import Path
 
 import pytest
-
 from forge_kinematics import RobotModel
-
 
 TEST_ROBOT_URDF = textwrap.dedent(
     """\

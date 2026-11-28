@@ -1,5 +1,6 @@
 """Forge message definitions for Dora dataflow."""
 
+from forge_msgs import shm_ring
 from forge_msgs.arrow import ensure_record_batch
 from forge_msgs.audio import AudioChunk
 from forge_msgs.control import PolicyCommand, PolicyCommandStatus
@@ -36,7 +37,6 @@ from forge_msgs.point_cloud_buffer import (
     PointField,
 )
 from forge_msgs.pose import Pose, PoseSet
-from forge_msgs import shm_ring
 from forge_msgs.shm_ring import (
     ObservationData,
     ObservationEvictedError,

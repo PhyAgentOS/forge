@@ -26,6 +26,8 @@ from .dls import DlsConfig, PinocchioDlsSolver
 from .request import IKRequest
 from .types import IKOptions, PoseTarget
 
+FULL_RANGE_SEED_INDEX = 4
+
 
 def _finite_float(value: object, field: str, *, allow_zero: bool = True) -> float:
     if isinstance(value, bool) or not isinstance(value, Real):
@@ -38,6 +40,8 @@ def _finite_float(value: object, field: str, *, allow_zero: bool = True) -> floa
         raise ValueError(f"{field} must be finite")
     if not allow_zero and result <= 0.0:
         raise ValueError(f"{field} must be greater than zero")
+    if allow_zero and result < 0.0:
+        raise ValueError(f"{field} must be non-negative")
     return result
 
 
@@ -85,7 +89,7 @@ class RobustIKConfig:
     ik_position_tolerance_max_m: float = 0.002
     ik_orientation_weight: float = 0.01
     ik_damping: float = 0.1
-    ik_max_attempts: int = 8
+    ik_max_attempts: int = 12
     ik_attempt_timeout_ms: int = 80
     ik_seed_perturbation_rad: float = 0.35
 
@@ -124,6 +128,24 @@ class RobustIKConfig:
         object.__setattr__(self, "ik_max_attempts", attempts)
         object.__setattr__(self, "ik_attempt_timeout_ms", attempt_timeout_ms)
         object.__setattr__(self, "ik_seed_perturbation_rad", perturbation)
+
+
+def _midpoint_seed(
+    original: np.ndarray, lower: np.ndarray, upper: np.ndarray
+) -> np.ndarray:
+    """Compute a finite midpoint seed across bounded, semi-bounded, and continuous joints."""
+
+    seed = original.copy()
+    for index in range(len(original)):
+        lo = float(lower[index])
+        hi = float(upper[index])
+        if math.isfinite(lo) and math.isfinite(hi):
+            seed[index] = 0.5 * (lo + hi)
+        elif math.isfinite(lo):
+            seed[index] = max(float(original[index]), lo)
+        elif math.isfinite(hi):
+            seed[index] = min(float(original[index]), hi)
+    return seed
 
 
 @dataclass(slots=True)
@@ -196,29 +218,40 @@ class RobustIK:
             raise ValueError("target must be a finite 4x4 homogeneous matrix")
         original = np.array(measured_seed, dtype=np.float64, copy=True)
         group.to_robot_state(original)
-        if np.any(original < group.lower_limits) or np.any(original > group.upper_limits):
+        lower = np.asarray(group.lower_limits, dtype=np.float64)
+        upper = np.asarray(group.upper_limits, dtype=np.float64)
+        if np.any(original < lower) or np.any(original > upper):
             raise ValueError("measured seed is outside configured joint limits")
         base = original.copy()
         candidates: list[tuple[str, Any, np.ndarray]] = [
             ("dls", self.primary, base),
-            ("bounded", self.bounded, base),
-            ("dls_damped", self.damped, base),
         ]
+        if (
+            _scipy_least_squares is not None
+            and self.bounded is not self.primary
+            and self.bounded is not self.damped
+        ):
+            candidates.append(("bounded", self.bounded, base))
+        candidates.append(("dls_damped", self.damped, base))
         if self.cached is not None:
             candidates.append(("bounded_cached", self.bounded, self.cached.copy()))
         rng = np.random.default_rng(2401)
+        uniform_low = np.where(np.isfinite(lower), lower, original - np.pi)
+        uniform_high = np.where(np.isfinite(upper), upper, original + np.pi)
         for index in range(config.ik_max_attempts):
             if index == 0:
-                seed = (group.lower_limits + group.upper_limits) / 2.0
-            else:
+                seed = _midpoint_seed(original, lower, upper)
+            elif index < FULL_RANGE_SEED_INDEX:
                 seed = original + rng.normal(
                     0.0, config.ik_seed_perturbation_rad, len(original)
                 )
+            else:
+                seed = rng.uniform(uniform_low, uniform_high)
             candidates.append(
                 (
                     "bounded_seed",
                     self.bounded,
-                    np.clip(seed, group.lower_limits, group.upper_limits),
+                    np.clip(seed, lower, upper),
                 )
             )
         attempts: list[dict[str, Any]] = []
@@ -321,4 +354,10 @@ class RobustIK:
         return RobustIKResult(accepted, status, message, diagnostics)
 
 
-__all__ = ["RobustIK", "RobustIKConfig", "RobustIKResult", "rotation_log"]
+__all__ = [
+    "FULL_RANGE_SEED_INDEX",
+    "RobustIK",
+    "RobustIKConfig",
+    "RobustIKResult",
+    "rotation_log",
+]

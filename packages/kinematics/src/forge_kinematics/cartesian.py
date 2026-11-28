@@ -23,7 +23,7 @@ from .bounded_least_squares import (
 )
 from .dls import DlsConfig, PinocchioDlsSolver
 from .request import IKRequest
-from .robust_ik import RobustIKConfig, _so3_exp, rotation_log
+from .robust_ik import _so3_exp, rotation_log
 from .types import IKOptions, PoseTarget
 
 _IK_FAILED = "IK_FAILED"
@@ -67,18 +67,25 @@ def _target_matrix(value: object) -> np.ndarray:
     return matrix
 
 
-def _solver_config(solver: object) -> RobustIKConfig:
-    config = getattr(solver, "config", None)
-    if isinstance(config, RobustIKConfig):
-        return config
-    return RobustIKConfig()
+def _solver_damping(config: object) -> float:
+    raw_damping = getattr(config, "ik_damping", None)
+    if raw_damping is None:
+        return 0.1
+    return _positive_float(raw_damping, "ik_damping")
 
 
-def _local_solvers(group: Any, solver: object, config: RobustIKConfig) -> tuple[Any, ...]:
+def _solver_attempt_timeout_ms(config: object) -> float:
+    raw_timeout_ms = getattr(config, "ik_attempt_timeout_ms", 80)
+    if raw_timeout_ms is None:
+        return 80.0
+    return _positive_float(raw_timeout_ms, "ik_attempt_timeout_ms")
+
+
+def _local_solvers(group: Any, solver: object, damping: float) -> tuple[Any, ...]:
     primary = getattr(solver, "primary", None)
     bounded = getattr(solver, "bounded", None)
     if not isinstance(primary, PinocchioDlsSolver):
-        primary = PinocchioDlsSolver(group, DlsConfig(damping=config.ik_damping))
+        primary = PinocchioDlsSolver(group, DlsConfig(damping=damping))
     if isinstance(bounded, PinocchioBoundedLeastSquaresSolver):
         return (primary, bounded)
     if _scipy_least_squares is not None:
@@ -86,7 +93,7 @@ def _local_solvers(group: Any, solver: object, config: RobustIKConfig) -> tuple[
             primary,
             PinocchioBoundedLeastSquaresSolver(group, BoundedLeastSquaresConfig(max_nfev=80)),
         )
-    damped = PinocchioDlsSolver(group, DlsConfig(damping=max(0.1, 2.0 * config.ik_damping)))
+    damped = PinocchioDlsSolver(group, DlsConfig(damping=max(0.1, 2.0 * damping)))
     return (primary, damped)
 
 
@@ -150,9 +157,9 @@ def plan_cartesian_line(
     translation = target[:3, 3] - start_pose[:3, 3]
     distance = float(np.linalg.norm(translation))
     steps = max(1, math.ceil(max(distance / linear_step, rotation_angle / angular_step)))
-    config = _solver_config(solver)
-    local_solvers = _local_solvers(group, solver, config)
-    attempt_timeout_s = config.ik_attempt_timeout_ms / 1000.0
+    config = getattr(solver, "config", None)
+    local_solvers = _local_solvers(group, solver, _solver_damping(config))
+    attempt_timeout_s = _solver_attempt_timeout_ms(config) / 1000.0
     waypoints: list[tuple[float, ...]] = [tuple(float(value) for value in start)]
     previous = start
     observed_max_step = 0.0
