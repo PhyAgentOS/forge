@@ -1826,3 +1826,95 @@ def test_socket_task_cancellation_closes_client_socket_cleanly_and_shares_deadli
                 )
 
     asyncio.run(scenario())
+
+
+def test_cancel_retries_transient_503_and_early_stop_uses_cancel_deadline(
+    recwarn: pytest.WarningsRecorder,
+) -> None:
+    """_cancel_and_confirm retries transient POST /cancel failures, early stop bounds
+    _resolve_terminal to cancel_timeout_s, and expired deadlines emit no RuntimeWarning."""
+    import warnings
+
+    warnings.simplefilter("always", RuntimeWarning)
+    cancel_calls = 0
+    seen_result_timeouts: list[float | None] = []
+
+    def handler(request: LoopbackRequest) -> LoopbackResponse:
+        nonlocal cancel_calls
+        if request.url.path == "/tools/arm/move:invoke":
+            return _HttpxShim.Response(
+                202, json={"ok": True, "data": {"invocation_id": "inv-retry-c"}}
+            )
+        if request.url.path == "/invocations/inv-retry-c/cancel":
+            cancel_calls += 1
+            if cancel_calls == 1:
+                return _HttpxShim.Response(503, json={"ok": False})
+            return _HttpxShim.Response(202, json={"ok": True})
+        if request.url.path == "/invocations/inv-retry-c":
+            # Once the second cancel succeeds, assume the action actually finished just before
+            # cancel took effect so run_action proceeds into _resolve_terminal -> _fetch_result.
+            phase = "completed" if cancel_calls >= 2 else "running"
+            return _HttpxShim.Response(200, json={"ok": True, "data": {"phase": phase}})
+        if request.url.path == "/invocations/inv-retry-c/result":
+            return _HttpxShim.Response(
+                200,
+                json={
+                    "ok": True,
+                    "data": {
+                        "status": "available",
+                        "result": {"status": "succeeded", "outputs": {"done": True}},
+                    },
+                },
+            )
+        return _HttpxShim.Response(404, json={"ok": False})
+
+    async def scenario() -> None:
+        stop_event = asyncio.Event()
+        stop_event.set()
+        transport = MockLoopbackTransport(handler)
+        orig_send = transport.send
+
+        async def recording_send(
+            request: LoopbackRequest, *, timeout_s: float, stream: bool = False
+        ) -> LoopbackResponse:
+            if request.url.path.endswith("/result"):
+                seen_result_timeouts.append(timeout_s)
+            return await orig_send(request, timeout_s=timeout_s, stream=stream)
+
+        transport.send = recording_send  # type: ignore[method-assign]
+        async with GatewayLoopbackClient(transport=transport) as client:
+            out = await client.run_action(
+                ("arm", "move"),
+                {},
+                stop_event=stop_event,
+                use_sse=False,
+                timeout_s=300.0,
+                cancel_timeout_s=1.2,
+                poll_interval_s=0.01,
+                cancel_poll_interval_s=0.01,
+            )
+            assert out == {"done": True}
+            assert cancel_calls == 2
+            assert len(seen_result_timeouts) == 1
+            assert seen_result_timeouts[0] is not None
+            # Must be bounded by cancel_timeout_s (<= 1.2s), NOT action timeout_s (300s).
+            assert seen_result_timeouts[0] <= 1.25
+
+        # Also exercise immediate zero-remaining deadline on _StdlibSocketTransport.send
+        # to verify no un-awaited coroutine RuntimeWarning is emitted.
+        from forge_tool.loopback_client import _StdlibSocketTransport
+
+        sock_transport = _StdlibSocketTransport()
+        with pytest.raises(LoopbackTimeoutError):
+            await sock_transport.send(
+                LoopbackRequest(
+                    "GET", LoopbackURL.parse("http://127.0.0.1:9", "/ping"), {}
+                ),
+                timeout_s=1e-9,
+            )
+
+    asyncio.run(scenario())
+    unawaited = [
+        w for w in recwarn if issubclass(w.category, RuntimeWarning) and "never awaited" in str(w.message)
+    ]
+    assert unawaited == []

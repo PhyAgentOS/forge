@@ -254,9 +254,10 @@ class _StdlibSocketTransport:
 
         ssl_ctx = ssl.create_default_context() if request.url.scheme == "https" else None
         try:
+            rem = _remaining()
             reader, writer = await asyncio.wait_for(
                 asyncio.open_connection(request.url.host, request.url.port, ssl=ssl_ctx),
-                timeout=_remaining(),
+                timeout=rem,
             )
         except TimeoutError as exc:
             raise LoopbackTimeoutError(f"connect timed out: {request.url.raw}") from exc
@@ -295,9 +296,11 @@ class _StdlibSocketTransport:
             writer.write(raw_head)
             if request.content:
                 writer.write(request.content)
-            await asyncio.wait_for(writer.drain(), timeout=_remaining())
+            rem = _remaining()
+            await asyncio.wait_for(writer.drain(), timeout=rem)
 
-            status_line = await asyncio.wait_for(reader.readline(), timeout=_remaining())
+            rem = _remaining()
+            status_line = await asyncio.wait_for(reader.readline(), timeout=rem)
             if not status_line:
                 raise LoopbackTransportError("empty HTTP status line from gateway")
             parts = status_line.decode("latin-1", errors="replace").strip().split(None, 2)
@@ -307,7 +310,8 @@ class _StdlibSocketTransport:
 
             resp_headers: dict[str, str] = {}
             while True:
-                hline = await asyncio.wait_for(reader.readline(), timeout=_remaining())
+                rem = _remaining()
+                hline = await asyncio.wait_for(reader.readline(), timeout=rem)
                 if not hline:
                     raise LoopbackTransportError("truncated HTTP headers from gateway")
                 if hline in (b"\r\n", b"\n"):
@@ -332,9 +336,10 @@ class _StdlibSocketTransport:
                     on_close=_close_writer,
                 )
 
+            rem = _remaining()
             body = await asyncio.wait_for(
                 _read_full_body(reader, resp_headers, chunked=chunked),
-                timeout=_remaining(),
+                timeout=rem,
             )
             writer.close()
             with contextlib.suppress(Exception):
@@ -1040,7 +1045,7 @@ class GatewayLoopbackClient:
         resolve_deadline = deadline
         if phase_hint in ("stop", "deadline"):
             cancel_deadline = loop.time() + cancel_budget_s
-            resolve_deadline = max(deadline, cancel_deadline)
+            resolve_deadline = cancel_deadline
             confirmed_phase = await self._cancel_and_confirm(
                 invocation_id,
                 cancel_timeout_s=cancel_budget_s,
@@ -1260,20 +1265,36 @@ class GatewayLoopbackClient:
     ) -> str | None:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + cancel_timeout_s
-        remaining = deadline - loop.time()
-        if remaining > 0.0:
-            try:
-                response = await self._request(
-                    "POST", f"/invocations/{invocation_id}/cancel", timeout_s=remaining
-                )
-                if _cancel_is_unsupported(response):
-                    stop_remaining = deadline - loop.time()
-                    if stop_remaining > 0.0:
-                        await self._stop_session(invocation_id, timeout_s=stop_remaining)
-            except Exception as exc:
-                if not (_is_transport_error(exc) or _is_transport_timeout(exc)):
-                    raise
+        cancel_sent = False
+        use_stop_only = False
         while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0.0:
+                return None
+            if not cancel_sent:
+                try:
+                    if use_stop_only:
+                        cancel_sent = await self._stop_session(
+                            invocation_id, timeout_s=remaining
+                        )
+                    else:
+                        response = await self._request(
+                            "POST",
+                            f"/invocations/{invocation_id}/cancel",
+                            timeout_s=remaining,
+                        )
+                        if _cancel_is_unsupported(response):
+                            use_stop_only = True
+                            stop_remaining = deadline - loop.time()
+                            if stop_remaining > 0.0:
+                                cancel_sent = await self._stop_session(
+                                    invocation_id, timeout_s=stop_remaining
+                                )
+                        elif response.status_code < 500:
+                            cancel_sent = True
+                except Exception as exc:
+                    if not (_is_transport_error(exc) or _is_transport_timeout(exc)):
+                        raise
             remaining = deadline - loop.time()
             if remaining <= 0.0:
                 return None
@@ -1297,14 +1318,16 @@ class GatewayLoopbackClient:
                 return None
             await asyncio.sleep(min(poll_interval_s, sleep_budget))
 
-    async def _stop_session(self, invocation_id: str, *, timeout_s: float) -> None:
+    async def _stop_session(self, invocation_id: str, *, timeout_s: float) -> bool:
         try:
-            await self._request(
+            response = await self._request(
                 "POST", f"/invocations/{invocation_id}/stop", timeout_s=timeout_s
             )
+            return response.status_code < 500
         except Exception as exc:
             if not (_is_transport_error(exc) or _is_transport_timeout(exc)):
                 raise
+            return False
 
     async def _fetch_status(
         self, invocation_id: str, *, timeout_s: float | None = None
