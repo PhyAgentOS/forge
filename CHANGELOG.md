@@ -4,6 +4,19 @@ Forge package families are versioned independently. Python, Rust, and C++ implem
 
 ## Unreleased
 
+### forge-kinematics 2.1.0
+
+- Add `CalibratedFrameSpec`, `load_calibrated_frames`, and `KinematicTreeBuffer` for time-interpolated whole-body forward kinematics, calibrated sensor frame resolution, and bounded stationary-window verification without adding runtime dependencies outside `numpy` and `pin`.
+- Add `RobustIK`, `RobustIKConfig`, `RobustIKResult`, `rotation_log`, `CartesianLineResult`, and `plan_cartesian_line` for deterministic multi-seed IK and branch-jump-guarded straight Cartesian line planning.
+
+### forge-msgs 2.2.0
+
+- Add Python `ObservationHandle`, `ObservationData`, `ObservationEvictedError`, and `ShmObservationRing` optimistic seqlock shared-memory Arrow IPC 3D observation ring contracts without changing the `forge_msgs.v1` wire schema.
+
+### forge-tool 2.1.0
+
+- Add `EndpointLeaseManager` readiness-gated endpoint registration lease helper, `PrimitiveErrorCode` / `PRIMITIVE_ERROR_SPECS` / `PRIMITIVE_CONVENTIONS` / `to_tool_error` manipulation & navigation error contracts, and dependency-free Python 3.11+ `GatewayLoopbackClient` for HTTP/SSE loopback Query and Action orchestration with confirmed cascade-cancel semantics.
+
 ## forge-tool 2.0.1 - 2026-11-20
 
 Family tag: `forge-tool-v2.0.1`

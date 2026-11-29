@@ -1,5 +1,6 @@
 """Forge message definitions for Dora dataflow."""
 
+from forge_msgs import shm_ring
 from forge_msgs.arrow import ensure_record_batch
 from forge_msgs.audio import AudioChunk
 from forge_msgs.control import PolicyCommand, PolicyCommandStatus
@@ -36,6 +37,12 @@ from forge_msgs.point_cloud_buffer import (
     PointField,
 )
 from forge_msgs.pose import Pose, PoseSet
+from forge_msgs.shm_ring import (
+    ObservationData,
+    ObservationEvictedError,
+    ObservationHandle,
+    ShmObservationRing,
+)
 from forge_msgs.teleop import TeleopObservation
 from forge_msgs.text import Text
 from forge_msgs.tool import ToolMessage, ToolMessageSizeError, ToolMessageType
@@ -83,6 +90,9 @@ __all__ = [
     "MovePoseFeedback",
     "MovePoseGoal",
     "MovePoseResult",
+    "ObservationData",
+    "ObservationEvictedError",
+    "ObservationHandle",
     "PointCloud",
     "PointCloudBatch",
     "PointCloudBuffer",
@@ -94,10 +104,12 @@ __all__ = [
     "Pose",
     "PoseSet",
     "SegmentationMaskSet",
+    "ShmObservationRing",
     "TeleopObservation",
     "Text",
     "ToolMessage",
     "ToolMessageSizeError",
     "ToolMessageType",
     "ensure_record_batch",
+    "shm_ring",
 ]

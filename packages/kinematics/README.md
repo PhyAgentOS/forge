@@ -115,3 +115,10 @@ Failed solves return no `solution`; callers must explicitly opt into `approximat
 For bounded solves, construct `BoundedLeastSquaresConfig` with optional `joint_position_bounds` or native-unit `joint_limit_margins`. These interior bounds apply only to free joints; dynamic fixed joints are still checked against the URDF hard limits. Absolute `joint_position_bounds` are intentionally rejected for continuous joints because a linear interval is ambiguous across the wrap boundary; use `IKOptions.max_solution_joint_displacement` for a seed-relative manifold bound instead. A free seed outside the effective box is projected before optimization and reported through `IKResult.seed_was_projected`. `regularization_weight` penalizes displacement from the group's neutral posture, while `smooth_weight` penalizes displacement from the effective seed. `max_nfev` strictly bounds model kinematics evaluations and `IKOptions.timeout_s` provides an independent soft deadline; on failure, the opt-in approximate result is the evaluated feasible candidate with the lowest pose residual, not merely SciPy's final regularized state.
 
 Every target names its `reference_frame`, which must equal the group's base frame; frame transforms stay in the adapter layer. `IKResult.raw_*` errors describe the complete pose difference, while `active_*` errors include only enabled task axes and determine convergence. `timeout_s` is a soft deadline: native Pinocchio or linear-algebra calls already in progress cannot be preempted.
+
+
+## Calibrated frames, tree buffer, and straight Cartesian lines (2.1+)
+
+- `CalibratedFrameSpec` & `load_calibrated_frames`: load calibrated sensor mounts (`nominal_from_urdf` residual or parent-relative extrinsic) from dicts, JSON, or YAML.
+- `KinematicTreeBuffer`: bounded monotonic `JointState` history resolving interpolated whole-body `T_target_source` transforms and continuous stationary-window checks.
+- `RobustIK` & `plan_cartesian_line`: bounded multi-seed IK and branch-jump-guarded straight Cartesian line interpolation (`CartesianLineResult`).

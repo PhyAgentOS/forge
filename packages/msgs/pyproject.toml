@@ -1,6 +1,6 @@
 [project]
 name = "forge-msgs"
-version = "2.1.0"
+version = "2.2.0"
 description = "Python message models and Arrow serialization for Forge robotics dataflows."
 readme = "README.md"
 authors = [

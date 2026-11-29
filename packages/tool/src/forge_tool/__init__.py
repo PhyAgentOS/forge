@@ -34,7 +34,31 @@ from .endpoint import (
     ToolSemantics,
     validate_execution_result,
 )
-
+from .handler import ToolEndpointHandler
+from .lease import EndpointLeaseManager
+from .loopback_client import (
+    DEFAULT_BASE_URL,
+    GatewayError,
+    GatewayLoopbackClient,
+    GatewayOutcomeUnknown,
+    GatewayStopped,
+    GatewayTimeout,
+    LoopbackRequest,
+    LoopbackResponse,
+    LoopbackTimeoutError,
+    LoopbackTransportError,
+    LoopbackURL,
+    MockLoopbackTransport,
+)
+from .primitives import (
+    PRIMITIVE_CONVENTIONS,
+    PRIMITIVE_ERROR_SPECS,
+    PrimitiveErrorCode,
+    PrimitiveErrorSpec,
+    is_retryable,
+    primitive_error_spec,
+    to_tool_error,
+)
 from .wire import (
     DEFAULT_MAX_MESSAGE_BYTES,
     MAX_JSON_DEPTH,
@@ -95,7 +119,6 @@ from .wire import (
     validate_registration_envelope,
     validate_response_correlation,
 )
-from .handler import ToolEndpointHandler
 
 try:
     __version__ = version("forge-tool")
@@ -103,18 +126,35 @@ except PackageNotFoundError:
     __version__ = "0+unknown"
 
 __all__ = [
+    "DEFAULT_BASE_URL",
     "DEFAULT_MAX_MESSAGE_BYTES",
     "MAX_JSON_DEPTH",
     "MAX_SAFE_JSON_INTEGER",
+    "PRIMITIVE_CONVENTIONS",
+    "PRIMITIVE_ERROR_SPECS",
     "TOOL_ENDPOINT_PROTOCOL",
     "TOOL_MESSAGE_TYPES",
     "ActionToolEndpoint",
+    "EndpointLeaseManager",
     "EndpointRegistryOperation",
     "EndpointRegistryResponse",
     "EndpointRegistryResponseStatus",
     "EndpointState",
     "EndpointStatus",
     "ExecutionPhase",
+    "GatewayError",
+    "GatewayLoopbackClient",
+    "GatewayOutcomeUnknown",
+    "GatewayStopped",
+    "GatewayTimeout",
+    "LoopbackRequest",
+    "LoopbackResponse",
+    "LoopbackTimeoutError",
+    "LoopbackTransportError",
+    "LoopbackURL",
+    "MockLoopbackTransport",
+    "PrimitiveErrorCode",
+    "PrimitiveErrorSpec",
     "QueryToolEndpoint",
     "SessionToolEndpoint",
     "ToolAccepted",
@@ -164,6 +204,7 @@ __all__ = [
     "invoke_request_to_payload",
     "invoke_response_from_payload",
     "invoke_response_to_payload",
+    "is_retryable",
     "make_control_request_envelope",
     "make_control_response_envelope",
     "make_endpoint_registry_response_envelope",
@@ -179,10 +220,12 @@ __all__ = [
     "make_status_request_envelope",
     "make_status_response_envelope",
     "make_unregister_envelope",
+    "primitive_error_spec",
     "result_response_from_payload",
     "result_response_to_payload",
     "status_response_from_payload",
     "status_response_to_payload",
+    "to_tool_error",
     "tool_context_to_payload",
     "tool_error_from_payload",
     "tool_error_to_payload",

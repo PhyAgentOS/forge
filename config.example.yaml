@@ -1,0 +1,125 @@
+# Forge 运动学标定树、多初值逆解（RobustIK）与端点租约管理配置示例
+#
+# `forge_kinematics.load_calibrated_frames()` 可直接加载本 YAML（或 JSON / 内存字典）中的
+# `frames`（或别名 `calibrated_frames`）列表。
+# 其余顶层扩展配置段（如下方的 `robust_ik` 与 `endpoint_lease`）会被 `load_calibrated_frames()`
+# 安全忽略，方便下游算子在同一个机器人配置文件中集中维护外参标定、逆解参数与注册租约参数。
+
+# 机器人工作站或本体实例的唯一标识符。
+robot_id: dual_arm_cell_01
+
+# 名义 URDF 运动学树的根参考坐标系名称（外参挂载与任务空间位姿均以该系为基准解析）。
+base_frame: arm_base
+
+# 按“父坐标系在前、子坐标系在后”拓扑顺序排列的标定坐标系定义列表。
+# `load_calibrated_frames()` 同时接受顶层键名 `frames:` 或 `calibrated_frames:`；
+# 列表中所有 `frame_id` 必须全局唯一且有向无环（若父系本身也是标定系，必须在前面先声明）。
+frames:
+  # 1) 挂载在已有 URDF 连杆上的外部传感器坐标系（`nominal_from_urdf: false`）。
+  #    此时 `frame_id` 不得与 URDF 已有连杆/坐标系重名。
+  #    位姿合成公式：`T_root_frame = T_root_parent @ delta_matrix`。
+  - frame_id: cam_primary_optical
+    # 承载该传感器的父坐标系名称（可为 URDF 已有连杆，或列表中更早声明的标定系）。
+    parent_frame: arm_base
+    # 设为 `false` 表示在 `parent_frame` 下新增一个外部子坐标系。
+    nominal_from_urdf: false
+    # 父系到当前系的 4x4 齐次刚体变换矩阵 `T_parent_frame`（平移单位：米；左上 3x3 必须满足正交且 det(R)=+1，
+    # 末行固定为 [0, 0, 0, 1]）。也可改用 `delta_pose: {xyz_m: [x, y, z], xyzw_quat: [qx, qy, qz, qw]}`；
+    # 两者均省略时默认取 4x4 单位矩阵。
+    delta_matrix:
+      - [1.0, 0.0, 0.0, 0.0562]
+      - [0.0, -1.0, 0.0, 0.0171]
+      - [0.0, 0.0, -1.0, 0.9130]
+      - [0.0, 0.0, 0.0, 1.0]
+    # 可选非负标定重投影/拟合均方根残差（单位：毫米 mm）。若顶层省略，加载器也会尝试读取 `metadata.residual_rms_mm`。
+    residual_rms_mm: 1.8
+    # 可选只读溯源元数据字典（加载后封装为不可变映射保存在 `CalibratedFrameSpec.metadata`）。
+    metadata:
+      calibrated_at: "2026-11-28"
+      method: hand_eye_charuco
+      sensor_serial: "cam-overhead-001"
+
+  # 2) 对已有 URDF 坐标系的标定残差补偿（`nominal_from_urdf: true`）。
+  #    此时 `frame_id` 必须已存在于 URDF 中，`parent_frame` 记录其运动学父连杆。
+  #    位姿合成公式：`T_root_frame = T_root_urdf_nominal @ delta_matrix`。
+  - frame_id: tcp
+    parent_frame: link6
+    nominal_from_urdf: true
+    delta_matrix:
+      - [0.999987500026, -0.004999979167, 0.0, 0.0004]
+      - [0.004999979167, 0.999987500026, 0.0, -0.0003]
+      - [0.0, 0.0, 1.0, 0.0012]
+      - [0.0, 0.0, 0.0, 1.0]
+    residual_rms_mm: 0.6
+    metadata:
+      calibrated_at: "2026-11-28"
+      method: pivot_touch_probe
+
+  # 3) 级联挂载在上方已标定 `tcp` 坐标系下的腕部手眼相机坐标系。
+  - frame_id: wrist_cam_optical
+    parent_frame: tcp
+    nominal_from_urdf: false
+    delta_matrix:
+      - [1.0, 0.0, 0.0, 0.0]
+      - [0.0, 1.0, 0.0, -0.045]
+      - [0.0, 0.0, 1.0, 0.025]
+      - [0.0, 0.0, 0.0, 1.0]
+    residual_rms_mm: 1.1
+    metadata:
+      calibrated_at: "2026-11-28"
+      method: wrist_hand_eye
+
+
+# ---------------------------------------------------------------------------
+# 参考参数段：forge_kinematics.RobustIKConfig 参数与默认值说明
+# ---------------------------------------------------------------------------
+# `RobustIK` 执行确定性的有界多初值数值逆运动学搜索（纯计算，不触发物理运动）；
+# `plan_cartesian_line()` 同样会从 `solver.config` 读取 `ik_damping` 与 `ik_attempt_timeout_ms`。
+robust_ik:
+  # 接受的 IK 解相对于实测初值的单关节最大位移上限（单位 rad 或 m）。
+  # 显式设置时必须 > 0.0；设为 `null`（默认）表示不限制跨分支关节总位移。
+  ik_max_solution_joint_displacement: null
+
+  # 计算数值 IK 位置收敛阈值时相对于调用方物理位置容差的缩放比例，范围 (0.0, 1.0]（默认 0.5）。
+  ik_position_tolerance_scale: 0.5
+
+  # `RobustIK.tolerances()` 返回的数值 IK 位置容差硬上限，单位米（> 0.0，默认 0.002）。
+  ik_position_tolerance_max_m: 0.002
+
+  # 数值 IK 优化目标中姿态残差相对于位置残差的权重系数（> 0.0，默认 0.01）。
+  ik_orientation_weight: 0.01
+
+  # 主阻尼最小二乘（DLS）求解器的阻尼因子（> 0.0，默认 0.1）；高阻尼回退求解器自动取 `max(0.1, 2 * ik_damping)`。
+  ik_damping: 0.1
+
+  # 单次逆解允许尝试的候选初值求解总次数上限（整数 >= 1，默认 12）。
+  # 依次尝试确定性初值（主 DLS、安装 SciPy 时的有界最小二乘、高阻尼 DLS、缓存解），随后第 0 号随机初值取关节中点，
+  # 第 1..3 号围绕实测角做高斯微扰，第 >= FULL_RANGE_SEED_INDEX（4）号在有界关节全量程内均匀采样
+  #（连续/无界关节自动回退到实测角 ±pi 邻域采样）。
+  ik_max_attempts: 12
+
+  # 单次候选求解器的软超时预算，单位毫秒（整数 >= 1，默认 80）。
+  ik_attempt_timeout_ms: 80
+
+  # 第 1..3 号局部高斯微扰初值的标准差，单位弧度（>= 0.0，默认 0.35）。
+  ik_seed_perturbation_rad: 0.35
+
+
+# ---------------------------------------------------------------------------
+# 参考参数段：forge_tool.EndpointLeaseManager 参数与内置时序规则说明
+# ---------------------------------------------------------------------------
+# `EndpointLeaseManager` 根据下游就绪探针门控 `endpoint.register` 注册信封并自动续期 Gateway 租约。
+endpoint_lease:
+  # 当前提供方运行进程/实例的唯一非空标识符。
+  endpoint_instance_id: motion-arm-process-1
+
+  # 等待 `endpoint.registry.response` 注册确认响应的超时时间，单位秒（> 0.0，默认 1.0）；超时后退避 0.2 秒重试。
+  response_timeout_s: 1.0
+
+  # `EndpointLeaseManager` 内置租约管理规则说明：
+  # - 就绪探针（`readiness_probes: Sequence[Callable[[], bool]] = ()`）：仅当所有探针均无异常返回 `True` 时才发起注册或续期；
+  #   若已持有的租约到达过期时刻，即使当前探针未就绪，`poll(now)` 也会立即将 `is_registered` 置回 `False`。
+  # - 租约主动续期时刻：`lease_ttl_ms / 3000.0` 秒（即 TTL 的 1/3 处）。
+  # - 租约失效截止时刻：`lease_ttl_ms / 1000.0` 秒。
+  # - 可重试拒绝、响应超时或收到缺失/非法 `lease_ttl_ms` 时的退避重试间隔：`0.2` 秒。
+  # - 不可重试注册拒绝的退避间隔：`86400.0` 秒（24 小时）。

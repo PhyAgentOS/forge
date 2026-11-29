@@ -2,11 +2,11 @@ schema_version = 1
 
 [packages]
 common = "2.1.0"
-msgs = "2.1.0"
+msgs = "2.2.0"
 robot = "2.0.0"
 policy = "2.0.0"
-kinematics = "2.0.0"
-tool = "2.0.1"
+kinematics = "2.1.0"
+tool = "2.1.0"
 
 [interfaces]
 msgs = 1

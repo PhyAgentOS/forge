@@ -414,12 +414,18 @@ Explicitly import from `forge_tool.dora`:
 - `tool_message_to_envelope`
 - `tool_envelope_to_message`
 
+## Endpoint lease, primitive errors, and loopback client (2.1+)
+
+- `EndpointLeaseManager`: readiness-gated endpoint registration and automatic lease renewal.
+- `PrimitiveErrorCode`, `PRIMITIVE_ERROR_SPECS`, `PRIMITIVE_CONVENTIONS`, `to_tool_error`: standard manipulation/navigation error semantics with non-retryable `OUTCOME_UNKNOWN` reconciliation rules.
+- `GatewayLoopbackClient`: dependency-free async HTTP/SSE loopback client for local Gateway Query and Action orchestration with confirmed cascade-cancel / Session stop handling.
+
 ## Protocol documentation
 
-- [Tool documentation index](https://github.com/PhyAgentOS/forge/blob/forge-tool-v2.0.1/interfaces/forge_tool/README.md)
-- [Architecture](https://github.com/PhyAgentOS/forge/blob/forge-tool-v2.0.1/interfaces/forge_tool/ARCHITECTURE.md)
-- [ToolEndpoint Wire protocol](https://github.com/PhyAgentOS/forge/blob/forge-tool-v2.0.1/interfaces/forge_tool/PROTOCOL.md)
-- [Canonical `ToolMessage` Arrow schema](https://github.com/PhyAgentOS/forge/blob/forge-msgs-v2.1.0/interfaces/forge_msgs/tool.v1.yaml)
+- [Tool documentation index](https://github.com/PhyAgentOS/forge/blob/forge-tool-v2.1.0/interfaces/forge_tool/README.md)
+- [Architecture](https://github.com/PhyAgentOS/forge/blob/forge-tool-v2.1.0/interfaces/forge_tool/ARCHITECTURE.md)
+- [ToolEndpoint Wire protocol](https://github.com/PhyAgentOS/forge/blob/forge-tool-v2.1.0/interfaces/forge_tool/PROTOCOL.md)
+- [Canonical `ToolMessage` Arrow schema](https://github.com/PhyAgentOS/forge/blob/forge-msgs-v2.2.0/interfaces/forge_msgs/tool.v1.yaml)
 
 ## Development
 
@@ -431,4 +437,4 @@ uv run pytest packages/tool/tests
 
 ## License
 
-Apache-2.0. See the release [LICENSE](https://github.com/PhyAgentOS/forge/blob/forge-tool-v2.0.1/LICENSE).
+Apache-2.0. See the release [LICENSE](https://github.com/PhyAgentOS/forge/blob/forge-tool-v2.1.0/LICENSE).
